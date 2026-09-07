@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stockflow-cn"
+version = "0.1.0"
+description = "轻量级多智能体 A 股投资分析框架（TradingAgents-CN 简化复刻）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "langgraph>=0.4",
+    "langchain-core>=0.3",
+    "langchain-openai>=0.3",
+    "openai>=1.0",
+    "akshare>=1.17",
+    "pandas>=2.0",
+    "diskcache>=5.6",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+include = ["stockflow*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
