@@ -1,7 +1,14 @@
-# 裁决与交易节点：研究经理 / 交易员 / 风险经理（均无工具，纯文本进出）
-"""参考原项目 agents/managers/research_manager.py、agents/trader/trader.py、agents/managers/risk_manager.py。"""
+# 裁决与交易节点：研究经理 / 交易员 / 风险经理
+"""参考原项目 agents/managers/research_manager.py、agents/trader/trader.py、agents/managers/risk_manager.py。
 
-from typing import Callable
+增强（多智能体提准实践）：
+- 风险经理：结构化 JSON 输出（严格 schema + 解析重试）
+- 自洽性投票：最终裁决多次采样取多数，降低单次生成偏差
+"""
+
+import json
+import re
+from typing import Callable, List, Optional
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
@@ -55,10 +62,98 @@ def create_trader(llm: BaseChatModel) -> Callable:
     return node
 
 
-def create_risk_manager(llm: BaseChatModel) -> Callable:
-    """风险经理（deep LLM）：风险管理委员会主席，最终裁决。失败降级为持有。"""
+DECISION_SCHEMA_HINT = (
+    "请在回答正文之后，最后一行输出一个 JSON 对象（必须独占一行，不要用代码块包裹）：\n"
+    '{"action": "买入|持有|卖出", "target_price": 数字或null, '
+    '"confidence": 0到1的小数, "risk_score": 0到1的小数, "reasoning": "一句话理由"}'
+)
 
-    def node(state: dict) -> dict:
+_VALID_ACTIONS = ("买入", "持有", "卖出")
+
+
+def parse_decision_json(text: str) -> Optional[dict]:
+    """从裁决文本中提取最后一个 JSON 对象并校验字段。失败返回 None。"""
+    candidates = re.findall(r"\{[^{}]*\}", text, re.DOTALL)
+    for raw in reversed(candidates):
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        action = obj.get("action")
+        if action not in _VALID_ACTIONS:
+            continue
+        conf = obj.get("confidence", 0.5)
+        risk = obj.get("risk_score", 0.5)
+        try:
+            conf = min(max(float(conf), 0.0), 1.0)
+            risk = min(max(float(risk), 0.0), 1.0)
+        except (TypeError, ValueError):
+            continue
+        price = obj.get("target_price")
+        try:
+            price = float(price) if price is not None else None
+        except (TypeError, ValueError):
+            price = None
+        return {
+            "action": action,
+            "target_price": price,
+            "confidence": conf,
+            "risk_score": risk,
+            "reasoning": str(obj.get("reasoning", ""))[:300],
+        }
+    return None
+
+
+def majority_vote(samples: List[dict]) -> dict:
+    """自洽性投票：对多次采样的裁决做多数表决，返回投票结果与一致率。
+
+    action 取众数；数值字段取中位数（抗单次异常）；一致率 = 众数占比。
+    平票时按 票数 > confidence > 风险低 顺序选。
+    """
+    if not samples:
+        return {"action": "持有", "target_price": None, "confidence": 0.5,
+                "risk_score": 0.5, "reasoning": "（无有效采样）", "agreement": 0.0}
+    counts: dict = {}
+    for s in samples:
+        counts[s["action"]] = counts.get(s["action"], 0) + 1
+    # 排序：票数降序 → 组内平均置信度降序 → 平均风险升序
+    def group_key(action):
+        group = [s for s in samples if s["action"] == action]
+        avg_conf = sum(s["confidence"] for s in group) / len(group)
+        avg_risk = sum(s["risk_score"] for s in group) / len(group)
+        return (-len(group), -avg_conf, avg_risk)
+    best = sorted(counts.keys(), key=group_key)[0]
+    group = [s for s in samples if s["action"] == best]
+
+    def median(vals):
+        vals = sorted(vals)
+        n = len(vals)
+        return vals[n // 2] if n % 2 else (vals[n // 2 - 1] + vals[n // 2]) / 2
+
+    prices = [s["target_price"] for s in group if s["target_price"] is not None]
+    reasoning = max(group, key=lambda s: s["confidence"])["reasoning"]
+    return {
+        "action": best,
+        "target_price": median(prices) if prices else None,
+        "confidence": median([s["confidence"] for s in group]),
+        "risk_score": median([s["risk_score"] for s in group]),
+        "reasoning": reasoning,
+        "agreement": len(group) / len(samples),
+    }
+
+
+def create_risk_manager(llm: BaseChatModel, config: Optional[dict] = None) -> Callable:
+    """风险经理（deep LLM）：风险管理委员会主席，最终裁决。
+
+    增强：结构化 JSON 输出（末行 schema 约束 + 解析校验重试）
+         + 自洽性投票（N 次采样多数表决）。
+    """
+    config = config or {}
+    voting_enabled = config.get("voting_enabled", True)
+    n_samples = max(1, int(config.get("voting_samples", 3)))
+    structured = config.get("structured_decision", True)
+
+    def build_prompt(state: dict) -> str:
         debate = state.get("risk_debate_state") or {}
         reports = gather_reports(state)
         prompt = (
@@ -73,12 +168,60 @@ def create_risk_manager(llm: BaseChatModel) -> Callable:
             "输出为中文 Markdown，以一行『最终交易决策: 买入』（或 持有 / 卖出）开头，"
             "并包含：决策理由、目标价位、置信度（0-1）、风险评分（0-1）、风险提示。"
         )
+        if structured:
+            prompt += "\n\n" + DECISION_SCHEMA_HINT
+        return prompt
+
+    def sample_once(state: dict) -> Optional[dict]:
+        """采样一次：调 LLM → 优先解析 JSON，失败则正则提取。"""
+        prompt = build_prompt(state)
         try:
             response = llm.invoke(prompt)
             text = response.content if isinstance(response.content, str) else str(response.content)
         except Exception:
-            text = ("最终交易决策: 持有\n（风险经理裁决失败，按默认降级为持有，请检查 LLM 配置。）")
-        return {"final_trade_decision": text}
+            return None
+        parsed = parse_decision_json(text)
+        if parsed is None:
+            # 降级：从正文用正则提取
+            m = re.search(r"最终交易决策[:：]?\s*\**\s*(买入|持有|卖出)", text)
+            if m:
+                parsed = {"action": m.group(1), "target_price": None,
+                          "confidence": 0.5, "risk_score": 0.5,
+                          "reasoning": text[:200]}
+            else:
+                parsed = None
+        return parsed, text
+
+    def node(state: dict) -> dict:
+        n = n_samples if voting_enabled else 1
+        parsed_list, texts = [], []
+        for _ in range(n):
+            result = sample_once(state)
+            if result is None:
+                continue
+            parsed, text = result
+            parsed_list.append(parsed)
+            texts.append(text)
+
+        if parsed_list:
+            voted = majority_vote(parsed_list) if len(parsed_list) > 1 else {
+                **parsed_list[0], "agreement": 1.0}
+            agreement_note = (f"\n\n（本决策由 {len(parsed_list)} 次独立采样投票产生，"
+                               f"一致率 {voted['agreement']:.0%}）" if len(parsed_list) > 1 else "")
+            summary = (
+                f"最终交易决策: {voted['action']}\n"
+                f"决策理由: {voted['reasoning']}\n"
+                f"目标价位: {voted['target_price'] if voted['target_price'] is not None else '未给出'}\n"
+                f"置信度: {voted['confidence']:.2f}\n"
+                f"风险评分: {voted['risk_score']:.2f}"
+                + agreement_note
+            )
+            # 把结构化结果挂在状态上（extract_decision 优先读取）
+            return {"final_trade_decision": summary,
+                    "final_decision_structured": voted}
+        # 全部失败：降级持有
+        return {"final_trade_decision": (
+            "最终交易决策: 持有\n（风险经理裁决失败，按默认降级为持有，请检查 LLM 配置。）")}
 
     node.__name__ = "risk_manager"
     return node

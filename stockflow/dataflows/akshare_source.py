@@ -2,6 +2,9 @@
 
 参考原项目 dataflows 的门面模式：接口层负责"拉数据 → 算指标 → 格式化文本"。
 AKShare 免费无 key；东财接口需要 UA，akshare 已内置处理，失败时降级为空结果。
+
+网络说明：尊重系统代理设置（部分网络环境下东财接口需经代理访问）。
+失败时指数退避重试，最终失败则返回"数据缺失"提示文本，流水线不中断。
 """
 
 import datetime as dt
@@ -11,6 +14,23 @@ import pandas as pd
 
 from stockflow.dataflows.cache import cached
 from stockflow.dataflows.indicators import attach_all_indicators
+
+
+def _fetch_with_retry(fetch_fn, retries: int = 3, delay: float = 2.0):
+    """网络重试包装：AKShare 东财接口偶发断连/限流，指数退避重试后仍失败返回 None。"""
+    import time
+    last_err = None
+    for attempt in range(retries):
+        try:
+            result = fetch_fn()
+            if result is not None:
+                return result
+            last_err = RuntimeError("数据源返回空结果")
+        except Exception as e:  # 网络抖动/限流/代理错误统一走重试
+            last_err = e
+        if attempt < retries - 1:
+            time.sleep(delay * (attempt + 1))
+    return None
 
 
 def _norm_symbol(symbol: str) -> str:
@@ -43,20 +63,87 @@ def _fmt(v) -> str:
     return str(v)
 
 
+def _fetch_ohlc_tencent(s: str, start: str, end: str, retries: int = 3):
+    """腾讯行情备用源（web.ifzq.gtimg.cn，免费无 key，直连可达性好）。
+
+    返回与 akshare stock_zh_a_hist 兼容的 DataFrame（中文列名），失败返回 None。
+    """
+    import requests
+
+    symbol = ("sh" if s.startswith(("6", "9")) else
+              "bj" if s.startswith(("4", "8")) else "sz") + s
+    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
+           f"param={symbol},day,{start},{end},640,qfq")
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    def pull():
+        r = requests.get(url, headers=headers, timeout=20)
+        r.raise_for_status()
+        payload = r.json()
+        node = payload.get("data", {}).get(symbol, {})
+        rows = node.get("qfqday") or node.get("day")
+        if not rows:
+            return None
+        # 行格式: [日期, 开, 收, 高, 低, 成交量(手), ...]；部分行尾部带非数字元数据
+        records = []
+
+        def _num(v):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) < 6:
+                continue
+            rec = {"日期": row[0], "开盘": _num(row[1]), "收盘": _num(row[2]),
+                   "最高": _num(row[3]), "最低": _num(row[4]),
+                   "成交量": _num(row[5]),
+                   "成交额": _num(row[6]) if len(row) > 6 else None}
+            if rec["开盘"] is None or rec["收盘"] is None:
+                continue
+            records.append(rec)
+        df = pd.DataFrame(records)
+        return df if not df.empty else None
+
+    return _fetch_with_retry(pull, retries=retries)
+
+
 def get_market_data(symbol: str, end_date: str, lookback_days: int = 365,
                     cache_ttl: int = 3600) -> str:
-    """拉取前复权日线 → 追加技术指标 → 输出近 10 日行情 + 指标摘要（中文）。"""
+    """拉取前复权日线 → 追加技术指标 → 输出近 10 日行情 + 多时间框架 + 背离检测（中文）。
+
+    增强（参考多智能体金融框架提准实践）：
+    - 多时间框架分析：1D/5D/20D/60D 四个窗口的趋势对比
+    - 量价背离检测：价格新高/新低但成交量萎缩时自动警示
+    """
     s = _norm_symbol(symbol)
     start, end = _trading_date_range(end_date, lookback_days)
     key = f"market:{s}:{end}:{lookback_days}"
 
     def fetch() -> str:
         import akshare as ak  # 延迟导入：无网络/未安装时仅影响本函数
-        df = ak.stock_zh_a_hist(symbol=s, period="daily",
-                                start_date=start.replace("-", ""),
-                                end_date=end.replace("-", ""), adjust="qfq")
-        if df is None or df.empty:
-            return None
+
+        def pull_eastmoney():
+            df = ak.stock_zh_a_hist(symbol=s, period="daily",
+                                    start_date=start.replace("-", ""),
+                                    end_date=end.replace("-", ""), adjust="qfq")
+            if df is None or df.empty:
+                return None
+            return df
+
+        df = _fetch_with_retry(pull_eastmoney, retries=2)
+        source_tag = "东方财富"
+        if df is None:
+            # 备用源：腾讯行情（部分网络环境东财接口被阻断，腾讯直连可达）
+            try:
+                df = _fetch_ohlc_tencent(s, start, end)
+                source_tag = "腾讯行情"
+            except Exception:
+                df = None
+        if df is None:
+            return ("股票 {s} 行情数据暂时无法获取（东财与腾讯数据源均连接失败，"
+                    "请检查网络/代理），请基于已有信息谨慎判断。".format(s=s))
         df = df.rename(columns={"日期": "date", "开盘": "open", "收盘": "close",
                                 "最高": "high", "最低": "low", "成交量": "volume",
                                 "成交额": "amount", "换手率": "turnover"})
@@ -65,7 +152,7 @@ def get_market_data(symbol: str, end_date: str, lookback_days: int = 365,
         df = attach_all_indicators(df)
         recent = df.tail(10)
 
-        lines = [f"股票 {s} 行情数据（前复权，截至 {end}，共 {len(df)} 个交易日）",
+        lines = [f"股票 {s} 行情数据（前复权，数据源：{source_tag}，截至 {end}，共 {len(df)} 个交易日）",
                  "", "【近 10 个交易日行情】"]
         header = "日期        开盘    收盘    最高    最低    涨跌幅%  成交额(万元)  换手率%"
         lines.append(header)
@@ -94,15 +181,35 @@ def get_market_data(symbol: str, end_date: str, lookback_days: int = 365,
         lines.append(f"BOLL: 上轨={_fmt(last['BOLL_UP'])} 中轨={_fmt(last['BOLL_MID'])} 下轨={_fmt(last['BOLL_LOW'])}")
         lines.append(f"KDJ: K={_fmt(last['K'])}  D={_fmt(last['D'])}  J={_fmt(last['J'])}")
 
-        # 简要趋势统计
         close = df["close"]
         if len(close) >= 60:
-            chg_5 = (close.iloc[-1] / close.iloc[-6] - 1) * 100
-            chg_20 = (close.iloc[-1] / close.iloc[-21] - 1) * 100
-            chg_60 = (close.iloc[-1] / close.iloc[-61] - 1) * 100
-            lines += ["", "【阶段涨跌幅】",
-                      f"近5日 {_fmt(chg_5)}%  近20日 {_fmt(chg_20)}%  近60日 {_fmt(chg_60)}%",
-                      f"区间最高 {_fmt(df['high'].max())}  区间最低 {_fmt(df['low'].min())}"]
+            lines += ["", "【阶段涨跌幅（多时间框架）】",
+                      f"近1日 {_fmt((close.iloc[-1] / close.iloc[-2] - 1) * 100)}%  "
+                      f"近5日 {_fmt((close.iloc[-1] / close.iloc[-6] - 1) * 100)}%  "
+                      f"近20日 {_fmt((close.iloc[-1] / close.iloc[-21] - 1) * 100)}%  "
+                      f"近60日 {_fmt((close.iloc[-1] / close.iloc[-61] - 1) * 100)}%",
+                      f"区间最高 {_fmt(df['high'].max())}  区间最低 {_fmt(df['low'].min())}",
+                      f"60日均线方向: {'上行' if close.iloc[-1] > last['MA60'] else '下行'}"
+                      f"（现价相对MA60 {'溢价' if close.iloc[-1] > last['MA60'] else '折价'}"
+                      f" {_fmt(abs((close.iloc[-1] / last['MA60'] - 1) * 100))}%）"]
+
+        # 量价背离检测（增强：反转点预警）
+        if len(df) >= 20:
+            vol5 = df["volume"].tail(5).mean()
+            vol20 = df["volume"].tail(20).mean()
+            price_up = close.iloc[-1] > close.iloc[-6]
+            divergence = ""
+            if price_up and vol5 < vol20 * 0.7:
+                divergence = "⚠️ 量价背离：价格上涨但近5日均量明显萎缩（不足20日均量的70%），上行动能可能不足"
+            elif not price_up and vol5 > vol20 * 1.3:
+                divergence = "⚠️ 量价背离：价格下跌但放量（超20日均量130%），注意恐慌抛售或主力对倒"
+            lines += ["", "【量价关系】",
+                      f"近5日均量/近20日均量 = {_fmt(vol5 / vol20)}（>1 放量，<1 缩量）"]
+            if divergence:
+                lines.append(divergence)
+            else:
+                lines.append("量价关系正常，无明显背离信号")
+
         return "\n".join(lines)
 
     return cached(key, cache_ttl, fetch)
@@ -115,28 +222,34 @@ def get_fundamentals(symbol: str, cache_ttl: int = 12 * 3600) -> str:
 
     def fetch() -> Optional[str]:
         import akshare as ak
-        parts = [f"股票 {s} 基本面数据", ""]
-        try:
+
+        def pull_fin():
             fin = ak.stock_financial_abstract(symbol=s)
-            if fin is not None and not fin.empty:
-                parts.append("【财务摘要（近期）】")
-                recent = fin.head(12)
-                cols = [c for c in recent.columns if c not in ("选项", "指标")]
-                parts.append(" | ".join(["指标"] + [str(c) for c in cols[:5]]))
-                for _, row in recent.iterrows():
-                    vals = [_fmt(row[c]) for c in cols[:5]]
-                    parts.append(" | ".join([str(row["指标"])] + vals))
-        except Exception as e:  # 单一接口失败不阻塞整体
-            parts.append(f"（财务摘要获取失败: {e}）")
-        try:
+            return fin if (fin is not None and not fin.empty) else None
+
+        def pull_val():
             val = ak.stock_a_indicator_lg(symbol=s)
-            if val is not None and not val.empty:
-                last = val.iloc[-1]
-                parts += ["", "【最新估值指标】",
-                          f"PE_TTM={_fmt(last.get('pe_ttm'))}  PB={_fmt(last.get('pb'))}  "
-                          f"股息率={_fmt(last.get('dv_ttm'))}%  总市值(亿)={_fmt(last.get('total_mv'))}"]
-        except Exception as e:
-            parts.append(f"（估值指标获取失败: {e}）")
+            return val if (val is not None and not val.empty) else None
+
+        fin = _fetch_with_retry(pull_fin, retries=2)
+        val = _fetch_with_retry(pull_val, retries=2)
+        if fin is None and val is None:
+            return None  # 双源全失败 → 不缓存，让上层降级
+
+        parts = [f"股票 {s} 基本面数据", ""]
+        if fin is not None:
+            parts.append("【财务摘要（近期）】")
+            recent = fin.head(12)
+            cols = [c for c in recent.columns if c not in ("选项", "指标")]
+            parts.append(" | ".join(["指标"] + [str(c) for c in cols[:5]]))
+            for _, row in recent.iterrows():
+                vals = [_fmt(row[c]) for c in cols[:5]]
+                parts.append(" | ".join([str(row["指标"])] + vals))
+        if val is not None:
+            last = val.iloc[-1]
+            parts += ["", "【最新估值指标】",
+                      f"PE_TTM={_fmt(last.get('pe_ttm'))}  PB={_fmt(last.get('pb'))}  "
+                      f"股息率={_fmt(last.get('dv_ttm'))}%  总市值(亿)={_fmt(last.get('total_mv'))}"]
         text = "\n".join(parts)
         return text if len(parts) > 2 else None
 
@@ -150,8 +263,13 @@ def get_news(symbol: str, cache_ttl: int = 4 * 3600, limit: int = 10) -> str:
 
     def fetch() -> Optional[str]:
         import akshare as ak
-        df = ak.stock_news_em(symbol=s)
-        if df is None or df.empty:
+
+        def pull():
+            df = ak.stock_news_em(symbol=s)
+            return df if (df is not None and not df.empty) else None
+
+        df = _fetch_with_retry(pull, retries=2)
+        if df is None:
             return None
         pos_words = ("增长", "上涨", "利好", "突破", "创新高", "盈利", "回购", "中标", "签约", "增持")
         neg_words = ("下跌", "亏损", "利空", "减持", "处罚", "违规", "诉讼", "业绩下滑", "质押", "预警")
@@ -178,11 +296,16 @@ def get_sentiment(symbol: str, cache_ttl: int = 4 * 3600) -> str:
 
     def fetch() -> str:
         import akshare as ak
-        try:
+
+        def pull():
             df = ak.stock_news_em(symbol=s)
-            titles = " ".join(str(t) for t in df["新闻标题"].tolist()) if df is not None and not df.empty else ""
-        except Exception:
-            titles = ""
+            return df if (df is not None and not df.empty) else None
+
+        df = _fetch_with_retry(pull, retries=2)
+        if df is None:
+            return (f"股票 {s} 市场情绪：近期新闻暂时无法获取（数据源连接失败），"
+                    f"情绪得分: 0.00，整体情绪判断: 中性（数据缺失，无明确信号）")
+        titles = " ".join(str(t) for t in df["新闻标题"].tolist())
         pos_words = ("增长", "上涨", "利好", "突破", "创新高", "盈利", "回购", "中标", "签约", "增持", "新高")
         neg_words = ("下跌", "亏损", "利空", "减持", "处罚", "违规", "诉讼", "业绩下滑", "质押", "预警", "问询")
         pos = sum(titles.count(w) for w in pos_words)

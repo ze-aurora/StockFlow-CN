@@ -22,8 +22,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "backend_url": os.environ.get("STOCKFLOW_BACKEND_URL", "https://open.bigmodel.cn/api/paas/v4/"),
     # OpenAI 兼容备用：provider 改 "openai" 并设置 OPENAI_API_KEY
     "llm_timeout": 180,
-    "llm_temperature": 0.7,
+    # 温度分层（增强：裁决用低温度保稳定，分析/辩论用较高温度保多样性）
+    "temperature_deep": 0.2,
+    "temperature_quick": 0.7,
     "llm_max_tokens": 4000,
+
+    # 自洽性投票（增强：最终裁决多次采样多数表决，降低单次偏差）
+    "voting_enabled": True,
+    "voting_samples": 3,             # 采样次数（奇数）
+
+    # 结构化裁决（增强：风险经理输出 JSON + 校验重试）
+    "structured_decision": True,
 
     # 辩论轮数（发言次数 = 轮数 x 辩手人数）
     "max_debate_rounds": 1,          # 多空辩论：2 x 1 = 2 次发言

@@ -50,3 +50,4 @@ class AgentState(MessagesState):
     # 第四阶段：风险辩论 → 风险经理最终裁决
     risk_debate_state: RiskDebateState
     final_trade_decision: str
+    final_decision_structured: dict    # 风险经理结构化裁决（投票产物，可选）

@@ -82,7 +82,7 @@ class TradingGraph:
         workflow.add_node("Risky Analyst", create_risky_debator(self.quick_llm))
         workflow.add_node("Safe Analyst", create_safe_debator(self.quick_llm))
         workflow.add_node("Neutral Analyst", create_neutral_debator(self.quick_llm))
-        workflow.add_node("Risk Judge", create_risk_manager(self.deep_llm))
+        workflow.add_node("Risk Judge", create_risk_manager(self.deep_llm, self.config))
 
         # 边：START → 第一个分析师
         first_label = ANALYST_LABELS[selected[0]]
@@ -143,6 +143,7 @@ class TradingGraph:
                                   "current_safe_response": "",
                                   "current_neutral_response": "", "count": 0},
             "final_trade_decision": "",
+            "final_decision_structured": {},
         }
 
     def propagate(self, ticker: str, trade_date: Optional[str] = None) -> Tuple[dict, dict]:
@@ -157,7 +158,21 @@ class TradingGraph:
         for chunk in self.graph.stream(init, stream_mode="values", config=config):
             final_state = chunk
 
-        decision = extract_decision(final_state.get("final_trade_decision", ""), ticker)
+        # 优先使用风险经理的结构化投票结果（增强），否则正则提取
+        structured = final_state.get("final_decision_structured") or {}
+        if structured.get("action") in ("买入", "持有", "卖出"):
+            decision = {
+                "ticker": ticker,
+                "action": structured["action"],
+                "target_price": structured.get("target_price"),
+                "confidence": structured.get("confidence", 0.5),
+                "risk_score": structured.get("risk_score", 0.5),
+                "reasoning": structured.get("reasoning", ""),
+            }
+            if "agreement" in structured:
+                decision["agreement"] = structured["agreement"]
+        else:
+            decision = extract_decision(final_state.get("final_trade_decision", ""), ticker)
         self._save_results(ticker, trade_date, final_state, decision)
         return final_state, decision
 

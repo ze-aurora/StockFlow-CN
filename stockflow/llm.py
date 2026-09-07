@@ -50,11 +50,17 @@ def create_llm(provider: str = "glm",
         model = config.get("quick_think_llm" if tier == "quick" else "deep_think_llm",
                            "glm-4-flash" if tier == "quick" else "glm-4-plus")
 
+    # 温度分层：裁决点（deep）低温度保稳定，分析/辩手（quick）较高温度保多样性
+    if tier == "deep":
+        temperature = config.get("temperature_deep", 0.2)
+    else:
+        temperature = config.get("temperature_quick", config.get("llm_temperature", 0.7))
+
     return ChatOpenAI(
         model=model,
         api_key=api_key,
         base_url=base_url,
-        temperature=config.get("llm_temperature", 0.7),
+        temperature=temperature,
         max_tokens=config.get("llm_max_tokens", 4000),
         timeout=config.get("llm_timeout", 180),
     )
