@@ -16,6 +16,7 @@
 import argparse
 import datetime as dt
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -147,6 +148,9 @@ def run_live_analysis(ticker: str, date: str, mock_llm=None):
     from stockflow.config import build_config
     # depth=3：风险辩论 2 轮（depth=2 时辩手各陈词一次无交锋，输入质量差）
     config = build_config(research_depth=3)
+    if os.environ.get("SF_DEEP_MODEL"):
+        # 临时降级开关：deep 档付费模型余额耗尽时用 SF_DEEP_MODEL=glm-4-flash 续跑
+        config["deep_think_llm"] = os.environ["SF_DEEP_MODEL"]
     if mock_llm is not None:
         ta = TradingGraph(config=config, llm_quick=mock_llm(), llm_deep=mock_llm())
     else:
