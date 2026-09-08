@@ -21,6 +21,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+try:  # 加载 .env（live 模式需要 ZHIPU_API_KEY）
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).parent / ".env")
+except ImportError:
+    pass
+
 from stockflow.dataflows.akshare_source import _fetch_ohlc_tencent, _norm_symbol
 
 # 240 样本池：30 股 × 8 时点（与 offline_experiment.py 一致，含跨行业大盘+中盘）
@@ -138,7 +144,7 @@ def run_live_analysis(ticker: str, date: str, mock_llm=None):
     """Live 模式：真实 12 智能体流水线（在历史时点上重放）。"""
     from stockflow.graph.trading_graph import TradingGraph
     from stockflow.config import build_config
-    config = build_config(research_depth=1)  # 快速档控成本
+    config = build_config(research_depth=2)  # 基础档：完整分析师+记忆，控成本
     if mock_llm is not None:
         ta = TradingGraph(config=config, llm_quick=mock_llm(), llm_deep=mock_llm())
     else:
@@ -150,11 +156,16 @@ def run_live_analysis(ticker: str, date: str, mock_llm=None):
 def main():
     parser = argparse.ArgumentParser(description="StockFlow-CN 回测")
     parser.add_argument("--live", action="store_true", help="真实 LLM 模式（需 key），默认 mock")
-    parser.add_argument("--samples", type=int, default=0, help="只跑前 N 个样本")
+    parser.add_argument("--samples", type=int, default=0,
+                        help="只跑前 N 只股票（含其全部时点）；0 = 全部")
     parser.add_argument("--out", default="backtest_results.json")
     args = parser.parse_args()
 
-    samples = SAMPLES[:args.samples] if args.samples else SAMPLES
+    if args.samples:
+        stocks = _STOCKS[:args.samples]
+        samples = [(t, d) for t in stocks for d in _DATES]
+    else:
+        samples = _ALL
     print(f"回测模式: {'LIVE（真实LLM）' if args.live else 'MOCK（管线验证）'}")
     print(f"样本数: {len(samples)}\n")
 
