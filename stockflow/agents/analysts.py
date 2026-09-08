@@ -68,7 +68,9 @@ def _make_analyst(llm: BaseChatModel,
         update = {"messages": new_messages, count_key: count + 1, start_key: start}
         # 无工具调用 → 报告定稿；有工具调用 → 等下一轮回来看数据再写报告
         if not getattr(result, "tool_calls", None):
-            update[report_key] = report if len(report.strip()) >= REPORT_MIN_LEN else "（分析失败：报告过短）"
+            # 数据源如实报告"无数据"的短文本是合法降级（如历史时点无新闻），
+            # 不是失败——只要 LLM 确实基于工具结果作答就放行。
+            update[report_key] = report if len(report.strip()) >= 30 else "（分析失败：报告过短）"
         elif count + 1 >= max_tool_calls:
             # 达到调用上限：强制把最后内容当报告（防死循环）
             update[report_key] = report or "（数据不足，无法生成完整报告）"

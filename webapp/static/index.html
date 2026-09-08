@@ -73,10 +73,19 @@ if (typeof window.klinecharts === "undefined") {
 <body>
 <div id="root"></div>
 <script>
-// Babel in-browser 编译 JSX 并执行（classic runtime：浏览器里没有模块系统，
-// automatic runtime 会输出 import 语句导致 SyntaxError）
+// 早期错误收集（诊断用）+ Babel in-browser 编译 JSX 并执行。
+// 注意：script type 用自定义类型 text/jsx-stockflow —— Babel standalone 会自动
+// 编译 type="text/babel" 的脚本，与这里的显式 loader 叠加会导致代码执行两次
+//（"useState has already been declared"），自定义类型绕开自动处理。
+window.__errs = [];
+window.addEventListener("error", function (e) {
+  window.__errs.push(String(e.message).slice(0, 150));
+});
+window.addEventListener("unhandledrejection", function (e) {
+  window.__errs.push("rejection: " + String(e.reason).slice(0, 150));
+});
 window.addEventListener("DOMContentLoaded", function () {
-  var src = document.querySelector("script[type='text/babel']");
+  var src = document.querySelector("script[type='text/jsx-stockflow']");
   if (!src) return;
   try {
     var out = Babel.transform(src.textContent,
@@ -91,22 +100,50 @@ window.addEventListener("DOMContentLoaded", function () {
   }
 });
 </script>
-<script type="text/babel">
+<script type="text/jsx-stockflow">
 
 const { useState, useEffect, useRef, useCallback } = React;
 
 // ---------- 工具 ----------
 const qs = new URLSearchParams(location.search);
-const TOKEN = qs.get("token") || Math.random().toString(36).slice(2, 12);
-if (!qs.get("token")) history.replaceState(null, "", `?token=${TOKEN}`);
+// P0 修复：token 由服务端签发（secrets 192bit），前端不再 Math.random（可反推）。
+// 同步异步初始化：无 token 时先向服务端申请，拿到后再渲染 App。
+let TOKEN = qs.get("token") || "";
 const api = {
-  get: (p) => fetch(`/api${p}`).then(r => r.json()),
-  post: (p, body) => fetch(`/api${p}`, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)}).then(async r => { const j = await r.json(); if (!r.ok) throw new Error(j.detail || r.statusText); return j; }),
+  get: (p) => fetch(`/api${p}`).then(async r => {
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.detail || r.statusText);   // P0-2：404 等异常必须 throw
+    return j;
+  }),
+  post: (p, body) => fetch(`/api${p}`, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)}).then(async r => { const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.detail || r.statusText); return j; }),
 };
+
+async function initToken() {
+  if (TOKEN) return;                       // 链接里带 token（分享场景）直接用
+  const r = await api.post("/session");
+  TOKEN = r.token;
+  history.replaceState(null, "", `?token=${TOKEN}`);
+}
 
 const ACTION_LABEL = {"买入": "buy", "持有": "hold", "卖出": "sell"};
 
 function fmtConf(c) { return c == null ? "-" : `${(c*100).toFixed(0)}%`; }
+
+function copyLink(link) {
+  // P2：非 HTTPS 环境无 navigator.clipboard —— 兜底 execCommand
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(link).catch(() => fallbackCopy(link));
+  }
+  fallbackCopy(link);
+  return Promise.resolve();
+}
+function fallbackCopy(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand("copy"); } catch (e) {}
+  ta.remove();
+}
 
 // ---------- 组件 ----------
 function Nav({ historyCount }) {
@@ -117,7 +154,7 @@ function Nav({ historyCount }) {
       <div className="brand">Stock<span>Flow</span>-CN</div>
       <div className="row" style={{gap: 8, alignItems: "center"}}>
         <div className="token-box" title="点击复制专属链接"
-             onClick={() => { navigator.clipboard.writeText(link); setCopied(true); setTimeout(()=>setCopied(false), 1500); }}
+             onClick={() => { copyLink(link).then(() => { setCopied(true); setTimeout(()=>setCopied(false), 1500); }); }}
              style={{cursor: "pointer"}}>
           我的专属链接: {TOKEN} {copied ? "✓ 已复制" : "⧉"}
         </div>
@@ -127,7 +164,8 @@ function Nav({ historyCount }) {
 }
 
 function LLMConfig({ configured, onSaved }) {
-  const saved = JSON.parse(sessionStorage.getItem("sf_llm") || "null");
+  let saved = null;
+  try { saved = JSON.parse(sessionStorage.getItem("sf_llm") || "null"); } catch (e) { saved = null; }
   const [form, setForm] = useState(saved || { provider: "glm", api_key: "", quick_model: "", deep_model: "" });
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
@@ -221,7 +259,8 @@ function KLine({ ticker }) {
       let m;
       while ((m = re.exec(text)) !== null) {
         rows.push({
-          timestamp: new Date(m[1]).getTime(),
+          // P2-1：本地零点解析，避免 UTC 解析在东八区偏一天
+          timestamp: new Date(m[1] + "T00:00:00").getTime(),
           open: +m[2], close: +m[3], high: +m[4], low: +m[5],
         });
       }
@@ -307,8 +346,13 @@ function App() {
 
   const pollTask = useCallback((taskId) => {
     if (pollRef.current) clearInterval(pollRef.current);
+    const startedAt = Date.now();
+    let polling = false;   // P2-6：防慢网络下轮询请求重叠
     pollRef.current = setInterval(async () => {
+      if (polling) return;
+      polling = true;
       try {
+        // P0-2 兜底：api.get 现在会 throw（404 等），异常/未知状态都终止轮询并给出可读提示
         const t = await api.get(`/task/${TOKEN}/${taskId}`);
         setTask(t);
         if (t.status === "done") {
@@ -316,10 +360,21 @@ function App() {
           const rep = await api.get(`/report/${TOKEN}/${taskId}`);
           setReports(rep.reports);
           refreshHistory();
-        } else if (t.status === "failed") {
+        } else if (t.status === "failed" || !t.status) {
           clearInterval(pollRef.current);
+          if (!t.status) setTask({ task_id: taskId, status: "failed",
+            error: "任务状态丢失（服务可能已重启，内存中的结果不会保留）" });
+        } else if (Date.now() - startedAt > 10 * 60 * 1000) {
+          // 硬超时：防 LLM hang 导致永久轮询
+          clearInterval(pollRef.current);
+          setTask({ task_id: taskId, status: "failed", error: "分析超时（超过 10 分钟），请稍后重试" });
         }
-      } catch (e) { clearInterval(pollRef.current); }
+      } catch (e) {
+        clearInterval(pollRef.current);
+        setTask({ task_id: taskId, status: "failed", error: "连接中断: " + e.message });
+      } finally {
+        polling = false;
+      }
     }, 3000);
   }, []);
 
@@ -380,7 +435,12 @@ function App() {
   );
 }
 
-ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+// App 需要先拿到服务端签发的 token 才能初始化（P0-1）
+async function boot() {
+  await initToken();
+  ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+}
+boot();
 </script>
 </body>
 </html>

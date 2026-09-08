@@ -25,11 +25,16 @@ def _resolve_provider(provider: str) -> str:
 def create_llm(provider: str = "glm",
                tier: str = "quick",
                model: Optional[str] = None,
-               config: Optional[dict] = None) -> BaseChatModel:
+               config: Optional[dict] = None,
+               api_key: Optional[str] = None,
+               base_url: Optional[str] = None) -> BaseChatModel:
     """按提供商与档位创建 LangChain Chat 模型。
 
     tier: "quick"（默认 glm-4-flash）或 "deep"（默认 glm-4-plus）。
     model 显式传入时优先；其次取 config 里的 quick/deep_think_llm。
+
+    api_key/base_url 显式传入时优先（多用户 Web 模式：每个用户自己的 key
+    仅在本次请求内存中使用，不落盘、不缓存到进程全局）。
     """
     from langchain_openai import ChatOpenAI
 
@@ -39,13 +44,13 @@ def create_llm(provider: str = "glm",
         raise LLMConfigError(f"不支持的 LLM 提供商: {provider!r}，可选: {list(PROVIDER_ENV)}")
 
     env_var, default_base = PROVIDER_ENV[p]
-    api_key = os.environ.get(env_var, "")
+    api_key = api_key or config.get("api_key") or os.environ.get(env_var, "")
     if not api_key:
         raise LLMConfigError(
             f"未设置环境变量 {env_var}。请在项目根目录创建 .env 文件写入 {env_var}=你的API密钥"
             f"（智谱 API key 可在 https://open.bigmodel.cn 免费申请）")
 
-    base_url = config.get("backend_url") or default_base
+    base_url = base_url or config.get("backend_url") or default_base
     if model is None:
         model = config.get("quick_think_llm" if tier == "quick" else "deep_think_llm",
                            "glm-4-flash" if tier == "quick" else "glm-4-plus")

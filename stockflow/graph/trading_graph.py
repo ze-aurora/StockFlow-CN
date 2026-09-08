@@ -32,10 +32,12 @@ class TradingGraph:
     """多智能体交易分析图：分析师 → 多空辩论 → 研究经理 → 交易员 → 风险辩论 → 风险经理。"""
 
     def __init__(self, config: Optional[Dict[str, Any]] = None, debug: bool = False,
-                 llm_quick=None, llm_deep=None, **overrides):
+                 llm_quick=None, llm_deep=None, save_results: bool = True, **overrides):
         self.config = build_config(**overrides) if config is None else dict(config)
         if debug:
             self.config["debug"] = True
+        # Web 多用户模式传 False：分析结果不写任何磁盘（用户数据只在内存）
+        self._do_save = save_results
         Toolkit.configure(self.config)
 
         # quick/deep 双模型（测试可注入 mock）
@@ -188,7 +190,8 @@ class TradingGraph:
                 and decision.get("confidence", 0.5) < 0.65):
             # 低置信度出手：不改 action（历史验证改了反而更差），只显式标注
             decision["low_confidence_flag"] = True
-        self._save_results(ticker, trade_date, final_state, decision)
+        if self._do_save:
+            self._save_results(ticker, trade_date, final_state, decision)
         return final_state, decision
 
     def _trend_guard(self, ticker: str, trade_date: str, decision: dict) -> dict:
