@@ -174,16 +174,60 @@ class TradingGraph:
         else:
             decision = extract_decision(final_state.get("final_trade_decision", ""), ticker)
 
+        # 硬性趋势过滤（v0.2.3）：LLM 逆势抄底是历史回测最大错误源（12 个下跌趋势
+        # 中的买入仅 4 中，000858 全部反向）。下行趋势中强制拦截"买入"。
+        decision = self._trend_guard(ticker, trade_date, decision)
+
         # 置信度过滤 + 分级仓位（64样本回测验证：conf>=0.75 准确率 52.2%，策略收益 +0.87%/5日，
         # 相对不过滤(44.7%/-0.17%)单调改善 —— 置信度是真实信号而非噪声）
         decision["suggested_position"] = position_size(decision)
         low_conf = (decision["action"] != "持有"
-                    and decision.get("confidence", 0.5) < 0.75
+                    and decision.get("confidence", 0.5) < 0.70
                     and decision.get("agreement", 1.0) < 1.0)
         if low_conf:
+            # 低置信度 + 低一致率的出手降级为持有（v0.2.2 只打标不执行，回测显示
+            # 19 个"观望"样本仍按买入统计，自相矛盾）
+            decision["action_original"] = decision["action"]
+            decision["action"] = "持有"
             decision["low_confidence_flag"] = True
+            decision["reasoning"] = (f"[低置信度拦截 conf={decision.get('confidence')}"
+                                     f" agree={decision.get('agreement')}] " + decision.get("reasoning", ""))
         self._save_results(ticker, trade_date, final_state, decision)
         return final_state, decision
+
+    def _trend_guard(self, ticker: str, trade_date: str, decision: dict) -> dict:
+        """下行趋势拦截（回测教训固化）：
+
+        60 日线下方且 20 日线向下（下行趋势）时，'买入'需右侧确认（收盘站上
+        10 日线）；未确认则降为'持有'。数据不可得时不动决策（fail-open 保流水线）。
+        """
+        if decision.get("action") != "买入":
+            return decision
+        try:
+            from stockflow.dataflows.akshare_source import get_market_data
+            text = get_market_data(ticker, trade_date, lookback_days=120, cache_ttl=3600)
+            # 输出格式: "MA5=39.94  MA10=39.57  MA20=39.13  MA60=38.03" + "60日均线方向: 上行/下行"
+            import re
+            close_m = re.search(r"MA5=\s*([\d.]+)", text)  # MA5 近似现价（取不到则放弃）
+            ma10_m = re.search(r"MA10=\s*([\d.]+)", text)
+            ma20_m = re.search(r"MA20=\s*([\d.]+)", text)
+            ma60_m = re.search(r"MA60=\s*([\d.]+)", text)
+            ma60_dir = re.search(r"60日均线方向[:：]?\s*(上行|下行|走平)", text)
+            if not (close_m and ma20_m and ma60_m and ma60_dir):
+                return decision
+            close, ma10 = float(close_m.group(1)), (float(ma10_m.group(1)) if ma10_m else None)
+            ma20, ma60 = float(ma20_m.group(1)), float(ma60_m.group(1))
+            # 下行趋势：60日线下方 + 20日线 < 60日线（或 60 日线方向明确下行）
+            in_downtrend = (close < ma60) and (ma20 < ma60 or ma60_dir.group(1) == "下行")
+            above_ma10 = (ma10 is not None and close >= ma10)
+            if in_downtrend and not above_ma10:
+                decision["action_original"] = "买入"
+                decision["action"] = "持有"
+                decision["reasoning"] = ("[趋势拦截：60日线下方且趋势向下，未站上10日线，"
+                                         "左侧买入风险高，降为持有] " + decision.get("reasoning", ""))
+        except Exception:
+            pass  # 数据失败不阻塞决策
+        return decision
 
     def _save_results(self, ticker: str, trade_date: str, state: dict, decision: dict) -> None:
         from pathlib import Path

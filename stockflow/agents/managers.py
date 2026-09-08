@@ -79,6 +79,13 @@ BACKTEST_LESSONS = (
     "请先判断当前处于哪种市况，再决定动量与均值回归证据的权重。\n"
     "- 决策时请显式检查：①现价偏离 20 日线百分比与量比；②60 日线上/下方；"
     "③这两个信号是否一致。信号矛盾时降低置信度并倾向'持有'。\n"
+    "【硬性纪律（历史错误复盘得出，违反即大概率亏损，必须执行）】\n"
+    "- 禁止左侧抄底：股价处于下行趋势（60 日线下方且 20 日线方向向下）时，"
+    "'超卖/RSI 低位/跌幅已深'都不构成买入理由。此时买入建议只允许在"
+    "出现右侧确认后给出——收盘价放量站上 10 日线且当日量比>1.2；否则只能'持有'或'卖出'。\n"
+    "- 禁止追深跌补刀：前 20 日跌幅超过 10% 的股票，'折价'不是买入理由，"
+    "下跌动能衰竭需要时间确认，倾向'持有'等待企稳。\n"
+    "- 看不清就持有：'持有'从不产生反向错误；出手（买入/卖出）必须有至少两条互相印证的证据。"
 )
 
 _VALID_ACTIONS = ("买入", "持有", "卖出")
@@ -170,11 +177,12 @@ def create_risk_manager(llm: BaseChatModel, config: Optional[dict] = None) -> Ca
         debate = state.get("risk_debate_state") or {}
         reports = gather_reports(state)
         # 市况感知（增强）：裁决前先看大盘环境，决定动量/均值回归权重
+        # 历史时点重放时用 trade_date 截取市况（防前视偏差）
         regime = ""
         if config.get("regime_aware", True):
             try:
                 from stockflow.dataflows.akshare_source import get_market_regime
-                regime = get_market_regime() + "\n\n"
+                regime = get_market_regime(as_of=state.get("trade_date")) + "\n\n"
             except Exception:
                 regime = ""
         prompt = (

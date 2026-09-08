@@ -215,10 +215,16 @@ def get_market_data(symbol: str, end_date: str, lookback_days: int = 365,
     return cached(key, cache_ttl, fetch)
 
 
-def get_fundamentals(symbol: str, cache_ttl: int = 12 * 3600) -> str:
-    """财务摘要（乐咕乐股接口）：核心财务指标近几期 + 最新估值。"""
+def get_fundamentals(symbol: str, cache_ttl: int = 12 * 3600,
+                     as_of: Optional[str] = None) -> str:
+    """财务摘要（乐咕乐股接口）：核心财务指标近几期 + 估值。
+
+    as_of（YYYY-MM-DD）：历史时点重放——财报期与估值行均截止到该日期，
+    防止回测时用到未来才披露的财报（财报公布晚于报告期末约 1-4 个月，
+    此处按"报告期末 <= as_of"近似，已显著强于不过滤）。
+    """
     s = _norm_symbol(symbol)
-    key = f"fundamentals:{s}"
+    key = f"fundamentals:{s}:{as_of or 'latest'}"
 
     def fetch() -> Optional[str]:
         import akshare as ak
@@ -235,6 +241,17 @@ def get_fundamentals(symbol: str, cache_ttl: int = 12 * 3600) -> str:
         val = _fetch_with_retry(pull_val, retries=2)
         if fin is None and val is None:
             return None  # 双源全失败 → 不缓存，让上层降级
+        if fin is not None and as_of:
+            # 财务摘要列为报告期（20260630 等），过滤掉晚于 as_of 的报告期
+            date_cols = [c for c in fin.columns
+                         if c not in ("选项", "指标") and str(c).isdigit() and len(str(c)) == 8]
+            keep = [c for c in date_cols if str(c) <= as_of.replace("-", "")]
+            if keep:
+                fin = fin[["选项", "指标"] + keep] if "选项" in fin.columns else fin[["指标"] + keep]
+        if val is not None and as_of and "trade_date" in val.columns:
+            val = val[val["trade_date"].astype(str) <= as_of]
+            if val.empty:
+                val = None
 
         parts = [f"股票 {s} 基本面数据", ""]
         if fin is not None:
@@ -256,10 +273,16 @@ def get_fundamentals(symbol: str, cache_ttl: int = 12 * 3600) -> str:
     return cached(key, cache_ttl, fetch)
 
 
-def get_news(symbol: str, cache_ttl: int = 4 * 3600, limit: int = 10) -> str:
-    """东方财富个股新闻标题 + 关键词情绪标记（简版情绪分析）。"""
+def get_news(symbol: str, cache_ttl: int = 4 * 3600, limit: int = 10,
+             as_of: Optional[str] = None) -> str:
+    """东方财富个股新闻标题 + 关键词情绪标记（简版情绪分析）。
+
+    as_of（YYYY-MM-DD）：历史时点重放模式——只保留发布时间 <= as_of 的新闻，
+    防止回测时把"未来新闻"喂给 LLM（前视偏差）。东财接口返回按时间倒序的最近
+    100 条，对 4 个月内的回测时点覆盖足够。
+    """
     s = _norm_symbol(symbol)
-    key = f"news:{s}:{limit}"
+    key = f"news:{s}:{limit}:{as_of or 'latest'}"
 
     def fetch() -> Optional[str]:
         import akshare as ak
@@ -271,6 +294,10 @@ def get_news(symbol: str, cache_ttl: int = 4 * 3600, limit: int = 10) -> str:
         df = _fetch_with_retry(pull, retries=2)
         if df is None:
             return None
+        if as_of:
+            df = df[df["发布时间"].astype(str).str.slice(0, 10) <= as_of]
+            if df.empty:
+                return f"股票 {s} 在 {as_of} 之前暂无可用新闻（数据源覆盖范围内）"
         pos_words = ("增长", "上涨", "利好", "突破", "创新高", "盈利", "回购", "中标", "签约", "增持")
         neg_words = ("下跌", "亏损", "利空", "减持", "处罚", "违规", "诉讼", "业绩下滑", "质押", "预警")
         lines = [f"股票 {s} 近期新闻（最多 {limit} 条）", ""]
@@ -289,10 +316,14 @@ def get_news(symbol: str, cache_ttl: int = 4 * 3600, limit: int = 10) -> str:
     return cached(key, cache_ttl, fetch)
 
 
-def get_sentiment(symbol: str, cache_ttl: int = 4 * 3600) -> str:
-    """简版市场情绪：基于新闻标题关键词统计（替代原项目的股吧/社媒占位实现）。"""
+def get_sentiment(symbol: str, cache_ttl: int = 4 * 3600,
+                 as_of: Optional[str] = None) -> str:
+    """简版市场情绪：基于新闻标题关键词统计（替代原项目的股吧/社媒占位实现）。
+
+    as_of：历史时点重放——统计发布时间 <= as_of 的新闻（防前视）。
+    """
     s = _norm_symbol(symbol)
-    key = f"sentiment:{s}"
+    key = f"sentiment:{s}:{as_of or 'latest'}"
 
     def fetch() -> str:
         import akshare as ak
@@ -302,9 +333,11 @@ def get_sentiment(symbol: str, cache_ttl: int = 4 * 3600) -> str:
             return df if (df is not None and not df.empty) else None
 
         df = _fetch_with_retry(pull, retries=2)
-        if df is None:
-            return (f"股票 {s} 市场情绪：近期新闻暂时无法获取（数据源连接失败），"
-                    f"情绪得分: 0.00，整体情绪判断: 中性（数据缺失，无明确信号）")
+        if df is not None and as_of:
+            df = df[df["发布时间"].astype(str).str.slice(0, 10) <= as_of]
+        if df is None or df.empty:
+            return (f"股票 {s} 市场情绪：{'截至 ' + as_of + ' 无可用新闻' if as_of else '近期新闻暂时无法获取'}"
+                    f"（数据源覆盖范围内），情绪得分: 0.00，整体情绪判断: 中性（数据缺失，无明确信号）")
         titles = " ".join(str(t) for t in df["新闻标题"].tolist())
         pos_words = ("增长", "上涨", "利好", "突破", "创新高", "盈利", "回购", "中标", "签约", "增持", "新高")
         neg_words = ("下跌", "亏损", "利空", "减持", "处罚", "违规", "诉讼", "业绩下滑", "质押", "预警", "问询")
@@ -323,21 +356,25 @@ def get_sentiment(symbol: str, cache_ttl: int = 4 * 3600) -> str:
     return cached(key, cache_ttl, fetch)
 
 
-def get_market_regime(cache_ttl: int = 3600) -> str:
+def get_market_regime(cache_ttl: int = 3600, as_of: Optional[str] = None) -> str:
     """市场整体环境：上证指数趋势 + 当日涨跌 → 趋势市/震荡市/弱市判读。
 
     供裁决角色调用：判断市况后决定动量/均值回归证据权重
     （240 样本回测证明风格切换是静态策略失效主因）。
     数据源：腾讯指数接口（轻量，直连可达）。
+    as_of：历史时点重放——指数数据与实时涨幅均截至该日（防前视）。
     """
-    key = "market_regime:latest"
+    key = f"market_regime:{as_of or 'latest'}"
 
     def fetch() -> str:
         import requests
 
+        end = as_of or "2026-09-08"
+        start = (dt.date.fromisoformat(end) - dt.timedelta(days=200)).isoformat()
+
         def pull_kline():
             r = requests.get("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
-                             params={"param": "sh000001,day,,2026-09-08,90,qfq"},
+                             params={"param": f"sh000001,day,,{end},120,qfq"},
                              headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
             r.raise_for_status()
             node = r.json().get("data", {}).get("sh000001", {})
@@ -375,15 +412,25 @@ def get_market_regime(cache_ttl: int = 3600) -> str:
         else:
             lines.append("（指数历史数据获取失败）")
 
-        rt = _fetch_with_retry(pull_realtime, retries=2)
-        if rt:
-            try:
-                parts = rt.split(";")[0].split("~")
-                if len(parts) > 35 and parts[3] and parts[4]:
-                    chg_pct = (float(parts[3]) / float(parts[4]) - 1) * 100
-                    lines.append(f"上证指数实时: {parts[3]}（今日 {chg_pct:+.2f}%）")
-            except (ValueError, IndexError):
-                pass
+        if as_of:
+            # 历史重放：当日涨跌直接由日K线算，不调实时接口（防前视）
+            if rows and len(rows) >= 2:
+                try:
+                    prev = float(rows[-2][2])
+                    cur = float(rows[-1][2])
+                    lines.append(f"上证指数当日涨跌: {(cur / prev - 1) * 100:+.2f}%")
+                except (ValueError, IndexError):
+                    pass
+        else:
+            rt = _fetch_with_retry(pull_realtime, retries=2)
+            if rt:
+                try:
+                    parts = rt.split(";")[0].split("~")
+                    if len(parts) > 35 and parts[3] and parts[4]:
+                        chg_pct = (float(parts[3]) / float(parts[4]) - 1) * 100
+                        lines.append(f"上证指数实时: {parts[3]}（今日 {chg_pct:+.2f}%）")
+                except (ValueError, IndexError):
+                    pass
         return "\n".join(lines)
 
     return cached(key, cache_ttl, fetch)

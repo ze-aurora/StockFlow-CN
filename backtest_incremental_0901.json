@@ -1,0 +1,95 @@
+{
+  "date": "2026-09-01",
+  "detail": [
+    {
+      "ticker": "600036",
+      "date": "2026-09-01",
+      "action": "买入",
+      "confidence": 0.7,
+      "agreement": 1.0,
+      "ret_1d": 0.024473813020065016,
+      "ret_5d": 0.09789525208028227,
+      "ret_20d": null,
+      "grade": "平"
+    },
+    {
+      "ticker": "601318",
+      "date": "2026-09-01",
+      "action": "买入",
+      "confidence": 0.8,
+      "agreement": 1.0,
+      "ret_1d": -1.0484011881880084,
+      "ret_5d": -2.673423029879418,
+      "ret_20d": null,
+      "grade": "反向"
+    },
+    {
+      "ticker": "600519",
+      "date": "2026-09-01",
+      "action": "持有",
+      "confidence": 0.65,
+      "agreement": 1.0,
+      "ret_1d": -0.15851518975652512,
+      "ret_5d": 0.7494844408876933,
+      "ret_20d": null,
+      "grade": "中性"
+    },
+    {
+      "ticker": "000858",
+      "date": "2026-09-01",
+      "action": "持有",
+      "confidence": 0.6,
+      "agreement": 1.0,
+      "ret_1d": -1.4060977307531752,
+      "ret_5d": -0.2505916747876813,
+      "ret_20d": null,
+      "grade": "中性"
+    },
+    {
+      "ticker": "600887",
+      "date": "2026-09-01",
+      "action": "买入",
+      "confidence": 0.75,
+      "agreement": 1.0,
+      "ret_1d": 0.26415094339622414,
+      "ret_5d": 0.11320754716981352,
+      "ret_20d": null,
+      "grade": "平"
+    },
+    {
+      "ticker": "000333",
+      "date": "2026-09-01",
+      "action": "买入",
+      "confidence": 0.75,
+      "agreement": 1.0,
+      "ret_1d": -0.5829237627157258,
+      "ret_5d": -2.6745913818722045,
+      "ret_20d": null,
+      "grade": "反向"
+    },
+    {
+      "ticker": "601899",
+      "date": "2026-09-01",
+      "action": "买入",
+      "confidence": 0.75,
+      "agreement": 1.0,
+      "ret_1d": -2.3124814705010155,
+      "ret_5d": 0.38541357841683777,
+      "ret_20d": null,
+      "grade": "平"
+    },
+    {
+      "ticker": "600276",
+      "date": "2026-09-01",
+      "action": "卖出",
+      "confidence": 0.75,
+      "agreement": 1.0,
+      "ret_1d": -1.4276443867618394,
+      "ret_5d": -1.1248107289638654,
+      "ret_20d": null,
+      "grade": "命中"
+    }
+  ],
+  "direction_accuracy_pct": 16.7,
+  "n_directional": 6
+}
