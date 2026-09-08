@@ -169,15 +169,26 @@ def create_risk_manager(llm: BaseChatModel, config: Optional[dict] = None) -> Ca
     def build_prompt(state: dict) -> str:
         debate = state.get("risk_debate_state") or {}
         reports = gather_reports(state)
+        # 市况感知（增强）：裁决前先看大盘环境，决定动量/均值回归权重
+        regime = ""
+        if config.get("regime_aware", True):
+            try:
+                from stockflow.dataflows.akshare_source import get_market_regime
+                regime = get_market_regime() + "\n\n"
+            except Exception:
+                regime = ""
         prompt = (
             f"你是风险管理委员会主席和风险辩论的主持人，正在对股票 {state.get('company_of_interest', '')} 的交易方案做最终裁决。\n\n"
+            f"{regime}"
             f"【交易员的方案】\n{state.get('trader_investment_plan', '')}\n\n"
             f"【风险辩论记录（激进/保守/中性三方）】\n{debate.get('history', '') or '（无辩论记录）'}\n\n"
             f"【分析师报告】\n{reports}\n\n"
             "任务：\n"
             "1. 总结三位风险辩手最有力的观点；\n"
-            "2. 从交易员的原始方案出发进行调整与完善（而非推翻重来）；\n"
-            "3. 给出最终交易决策。\n"
+            "2. 先结合上方【A股市场整体环境】判断当前市况（趋势市/震荡市/弱市），"
+            "再据此决定动量与均值回归类证据的权重；\n"
+            "3. 从交易员的原始方案出发进行调整与完善（而非推翻重来）；\n"
+            "4. 给出最终交易决策。\n"
             + BACKTEST_LESSONS +
             "输出为中文 Markdown，以一行『最终交易决策: 买入』（或 持有 / 卖出）开头，"
             "并包含：决策理由、目标价位、置信度（0-1）、风险评分（0-1）、风险提示。"
@@ -192,7 +203,9 @@ def create_risk_manager(llm: BaseChatModel, config: Optional[dict] = None) -> Ca
         try:
             response = llm.invoke(prompt)
             text = response.content if isinstance(response.content, str) else str(response.content)
-        except Exception:
+        except Exception as e:
+            import logging
+            logging.getLogger("stockflow").warning("风险经理采样失败: %s", e)
             return None
         parsed = parse_decision_json(text)
         if parsed is None:

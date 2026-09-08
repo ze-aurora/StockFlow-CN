@@ -11,13 +11,20 @@ from stockflow.config import DEFAULT_CONFIG
 
 
 class Toolkit:
-    """静态工具类：4 个 @tool 方法供 llm.bind_tools 使用。"""
+    """静态工具类：5 个 @tool 方法供 llm.bind_tools 使用。"""
 
     _config = DEFAULT_CONFIG.copy()
 
     @classmethod
     def configure(cls, config: dict) -> None:
         cls._config = config
+
+    @staticmethod
+    @tool
+    def get_market_regime() -> str:
+        """获取当前 A 股市场整体环境：主要指数位置、涨跌家数比例（市场宽度）、趋势度判读。用于判断当前是牛市/熊市/震荡市，决定动量与均值回归证据的权重。裁决与整体判断前应调用。"""
+        from stockflow.dataflows.akshare_source import get_market_regime as _get
+        return _get()
 
     @staticmethod
     @tool

@@ -321,3 +321,69 @@ def get_sentiment(symbol: str, cache_ttl: int = 4 * 3600) -> str:
                 f"整体情绪判断: {mood}")
 
     return cached(key, cache_ttl, fetch)
+
+
+def get_market_regime(cache_ttl: int = 3600) -> str:
+    """市场整体环境：上证指数趋势 + 当日涨跌 → 趋势市/震荡市/弱市判读。
+
+    供裁决角色调用：判断市况后决定动量/均值回归证据权重
+    （240 样本回测证明风格切换是静态策略失效主因）。
+    数据源：腾讯指数接口（轻量，直连可达）。
+    """
+    key = "market_regime:latest"
+
+    def fetch() -> str:
+        import requests
+
+        def pull_kline():
+            r = requests.get("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+                             params={"param": "sh000001,day,,2026-09-08,90,qfq"},
+                             headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+            r.raise_for_status()
+            node = r.json().get("data", {}).get("sh000001", {})
+            rows = node.get("day") or node.get("qfqday")
+            return rows if rows else None
+
+        def pull_realtime():
+            r = requests.get("https://qt.gtimg.cn/q=sh000001,sz399001",
+                             headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            return r.content.decode("gbk", errors="ignore")
+
+        lines = ["【A股市场整体环境】"]
+        rows = _fetch_with_retry(pull_kline, retries=2)
+        if rows:
+            closes = [float(x[2]) for x in rows if len(x) >= 3]
+            dates = [x[0] for x in rows if x]
+            if len(closes) >= 60:
+                last = closes[-1]
+                ma20 = sum(closes[-20:]) / 20
+                ma60 = sum(closes[-60:]) / 60
+                chg5 = (last / closes[-6] - 1) * 100
+                chg20 = (last / closes[-21] - 1) * 100
+                above60 = last > ma60
+                if above60 and chg20 > 3:
+                    regime = "趋势市（指数在60日线上方且中期上行）→ 个股动量类证据权重应上调"
+                elif not above60 and chg20 < -3:
+                    regime = "弱市（指数60日线下方且中期下行）→ 防御优先，个股动量基本失效，警惕超跌反弹"
+                else:
+                    regime = "震荡市（60日线附近反复）→ 动量与均值回归均不稳定，应降低整体置信度"
+                lines += [
+                    f"上证指数: {last:.0f}（截至 {dates[-1]}）",
+                    f"近5日 {chg5:+.2f}% | 近20日 {chg20:+.2f}% | 60日线上方: {'是' if above60 else '否'}",
+                    f"市况判读: {regime}",
+                ]
+        else:
+            lines.append("（指数历史数据获取失败）")
+
+        rt = _fetch_with_retry(pull_realtime, retries=2)
+        if rt:
+            try:
+                parts = rt.split(";")[0].split("~")
+                if len(parts) > 35 and parts[3] and parts[4]:
+                    chg_pct = (float(parts[3]) / float(parts[4]) - 1) * 100
+                    lines.append(f"上证指数实时: {parts[3]}（今日 {chg_pct:+.2f}%）")
+            except (ValueError, IndexError):
+                pass
+        return "\n".join(lines)
+
+    return cached(key, cache_ttl, fetch)

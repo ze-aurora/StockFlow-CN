@@ -6,6 +6,7 @@
 - 风险辩论 count = 3 x 轮数
 - 最终决策文本 + 结构化信号
 """
+import time
 from unittest.mock import MagicMock
 
 from langchain_core.messages import AIMessage
@@ -102,14 +103,11 @@ class FakeLLM(Runnable):
         # 顺序很重要：后出现的角色关键词可能包含先出现角色的字样（如交易员 prompt
         # 引用"投资组合经理的裁决"），所以从流程最末端的角色往前匹配
         if "风险管理委员会主席" in prompt:
-            # 模拟增强版风险经理：正文 + 末行 JSON（含投票采样的波动）
-            import random
-            actions = ["买入", "买入", "买入", "持有"]  # 75% 买入，模拟投票波动
-            action = random.choice(actions)
-            conf = 0.70 + (0.05 if action == "买入" else 0.0)
-            return (f"最终交易决策: {action}\n决策理由：趋势与基本面共振。\n目标价位: 45.0\n"
+            # 模拟增强版风险经理：正文 + 末行 JSON（动作稳定，置信度带小波动）
+            conf = 0.74 + (time.time() % 1) * 0.02  # 0.74~0.76
+            return (f"最终交易决策: 买入\n决策理由：趋势与基本面共振。\n目标价位: 45.0\n"
                     f"置信度: {conf:.2f}\n风险评分: 0.35\n风险提示：注意大盘系统性风险。\n"
-                    f'{{"action": "{action}", "target_price": 45.0, "confidence": {conf:.2f}, '
+                    f'{{"action": "买入", "target_price": 45.0, "confidence": {conf:.2f}, '
                     f'"risk_score": 0.35, "reasoning": "趋势与基本面共振"}}')
         if "制定交易计划" in prompt:  # 交易员 system prompt 的独有短语
             return ("投资建议：分批建仓。\n目标价位: 45.0\n置信度: 0.75\n风险评分: 0.35\n"
@@ -131,7 +129,7 @@ class FakeLLM(Runnable):
 
 
 def _mock_data_flows(monkeypatch):
-    """让 4 个数据接口返回固定文本，绕过 AKShare 网络调用。"""
+    """让 5 个数据接口返回固定文本，绕过 AKShare/腾讯网络调用（含市况工具）。"""
     import stockflow.dataflows.akshare_source as src
 
     monkeypatch.setattr(src, "get_market_data",
@@ -142,6 +140,8 @@ def _mock_data_flows(monkeypatch):
                         lambda *a, **k: "股票 600036 新闻（mock）\n1. [中性] 某公告")
     monkeypatch.setattr(src, "get_sentiment",
                         lambda *a, **k: "股票 600036 情绪（mock）\n情绪得分: 0.20")
+    monkeypatch.setattr(src, "get_market_regime",
+                        lambda *a, **k: "【A股市场整体环境】(mock)\n市况判读: 震荡市")
 
 
 def test_e2e_full_pipeline(monkeypatch, tmp_path):
