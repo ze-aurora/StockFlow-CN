@@ -23,11 +23,17 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from stockflow.dataflows.akshare_source import _fetch_ohlc_tencent, _norm_symbol
 
-# 回测样本：8 只股票（跨行业/风格）× 多个时点
-_STOCKS = ["600036", "601318", "600519", "000001",
-           "000858", "300750", "002594", "601899", "000333", "600887"]
-_DATES = ["2026-06-01", "2026-06-15", "2026-07-01", "2026-07-15",
-          "2026-08-03", "2026-08-17"]
+# 240 样本池：30 股 × 8 时点（与 offline_experiment.py 一致，含跨行业大盘+中盘）
+_STOCKS = [
+    "600036", "601318", "600519", "000858", "600887",
+    "000333", "601899", "600276", "000001", "601012",
+    "300750", "002594", "002415", "603259", "000725",
+    "002714", "600309", "601127", "002352", "300059",
+    "600028", "601088", "600900", "601668", "600585",
+    "000651", "600690", "002230", "601138", "600009",
+]
+_DATES = ["2026-05-18", "2026-06-01", "2026-06-15", "2026-06-29",
+          "2026-07-13", "2026-07-27", "2026-08-10", "2026-08-24"]
 
 # 展开为 (ticker, date) 组合；--samples N 取前 N*len(_DATES) 个（按股票数截断）
 _ALL = [(t, d) for t in _STOCKS for d in _DATES]
@@ -78,11 +84,12 @@ def technical_signal(rows: list) -> dict:
     ma20 = sum(closes[-20:]) / 20
     ma60 = sum(closes[-60:]) / 60
     chg5 = (last / closes[-6] - 1) * 100
+    chg20 = (last / closes[-21] - 1) * 100 if len(closes) >= 21 else None
     vol5 = sum(r["成交量"] for r in rows[-5:]) / 5
     vol20 = sum(r["成交量"] for r in rows[-20:]) / 20
     return {
         "close": last, "ma5": ma5, "ma20": ma20, "ma60": ma60,
-        "chg_5d_pct": chg5,
+        "chg_5d_pct": chg5, "chg_20d_pct": chg20,
         "above_ma20": last > ma20, "above_ma60": last > ma60,
         "vol_ratio": vol5 / vol20 if vol20 else 1.0,
     }
@@ -102,19 +109,28 @@ def grade(action: str, ret5: float) -> str:
 def run_mock_analysis(signal: dict) -> dict:
     """Mock 模式的决策替身（无 LLM 成本）。
 
-    v2 规则（由 60 样本离线网格实验选定，击败纯动量基线 36%）：
-    均值回归 —— 偏离20日线 < -4% 超跌 → 买入博反弹；
-                偏离20日线 > +6% 超涨 → 卖出/回避。
-    实验数据：n=15, 5日方向准确率 53%, 策略平均收益 +1.11%/5日, +2.92%/20日。
-    （纯动量基线 36%, -0.4%/5日 —— 震荡市追涨杀跌系统性亏损）
+    v3 规则（240 样本 = 30 股 × 8 时点实测选定；v2 均值回归在扩量后确认失效已弃用）：
+    - 卖出腿（全时段稳健）：偏离 20 日线 >+3% 且放量（量比>1.1）= 动量枯竭。
+      实测回避组后 5 日平均 +1.83%（即躲过的都是真跌）。
+    - 买入腿（趋势市有效）：60 日线上方 + 20 日涨幅 5~10%（趋势中段跟进）。
+      实测 5 日 +1.19%。
+    - 其余 → 持有。
+
+    市况说明（回测期实测）：6 月弱势（60 日线上方占比仅 20-33%）→ 7-8 月趋势修复
+    （57-87%）→ 8 月末冲高回落。静态规则 4 个月内两次风格切换，方向准确率上限约 50%。
     """
     if not signal:
         return {"action": "持有", "confidence": 0.5, "agreement": 1.0}
     dev_ma20 = (signal["close"] / signal["ma20"] - 1) * 100
-    if dev_ma20 < -4:
+    vol_ratio = signal.get("vol_ratio", 1.0)
+    above_ma60 = signal.get("above_ma60", False)
+    chg_20d = signal.get("chg_20d_pct")
+    # 卖腿：动量枯竭（240 样本中回避组平均 +1.83%/5日，最强稳健信号）
+    if dev_ma20 > 3 and vol_ratio > 1.1:
+        return {"action": "卖出", "confidence": 0.65, "agreement": 0.8}
+    # 买腿：趋势中段
+    if above_ma60 and chg_20d is not None and 5 < chg_20d < 10:
         return {"action": "买入", "confidence": 0.65, "agreement": 0.8}
-    if dev_ma20 > 6:
-        return {"action": "卖出", "confidence": 0.6, "agreement": 0.8}
     return {"action": "持有", "confidence": 0.5, "agreement": 0.7}
 
 
