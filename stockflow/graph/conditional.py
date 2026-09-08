@@ -35,6 +35,8 @@ class ConditionalLogic:
         """分析师 ReAct 循环：有 tool_calls 且未达上限 → 回分析师节点；否则 → 下一个节点。
 
         注意：ToolNode 执行后 messages 末尾是 ToolMessage，需检查最后一条 AIMessage。
+        消息隔离（v0.2.4）：只检查本分析师分段内的消息（start 索引之后），
+        避免误读到前序分析师的报告/tool_call。
         """
         report = state.get(ANALYST_REPORT_KEY[analyst], "")
         if report and len(report.strip()) > REPORT_MIN_LEN:
@@ -42,7 +44,9 @@ class ConditionalLogic:
         count = state.get(ANALYST_COUNT_KEY[analyst], 0)
         if count >= ANALYST_MAX_TOOL_CALLS[analyst]:
             return next_node
-        last_ai = next((m for m in reversed(state.get("messages", []))
+        start = state.get(f"{ANALYST_COUNT_KEY[analyst]}_start") or 0
+        segment = state.get("messages", [])[start:]
+        last_ai = next((m for m in reversed(segment)
                         if type(m).__name__ == "AIMessage"), None)
         if last_ai is not None and getattr(last_ai, "tool_calls", None):
             return tool_node

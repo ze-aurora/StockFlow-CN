@@ -36,23 +36,39 @@ def _make_analyst(llm: BaseChatModel,
                   report_key: str,
                   count_key: str,
                   max_tool_calls: int = 3) -> Callable:
-    """通用分析师节点工厂。"""
+    """通用分析师节点工厂。
+
+    消息隔离（v0.2.4）：每个分析师只看到初始 HumanMessage + 自己的 ReAct 轮次
+    （自己的 AIMessage tool_call 与配对的 ToolMessage 完整保留）。
+    旧实现把全流水线共享 messages（含前序分析师的定稿报告）喂给后续分析师，
+    导致 news/情绪/基本面报告 100% 复制技术面报告（64/64 样本 md5 相同）。
+
+    实现说明：隔离用"位置法"——state 里记录本分析师段在 messages 中的起始索引
+    （<count_key>_start）。ToolNode 追加的 ToolMessage 紧跟在本分析师的 tool_call
+    AIMessage 之后，属于同一分段，天然被包含；前序分析师的报告位于 start 之前，被排除。
+    """
     prompt = ChatPromptTemplate.from_messages([
         ("system", role_desc + "\n" + system_extra),
         MessagesPlaceholder("messages"),
     ])
     chain = prompt | llm.bind_tools([tool])
+    start_key = f"{count_key}_start"
 
     def node(state: dict) -> dict:
-        messages = list(state.get("messages", []))
+        all_messages = list(state.get("messages", []))
+        start = state.get(start_key)  # None = 本分析师尚未开过口
+        if start is None or start >= len(all_messages):
+            start = len(all_messages)  # 首次进入：从当前末尾开始自己的分段
+        # 自己的完整 ReAct 上下文 = 初始指令 + 分段内全部消息（AIMessage+ToolMessage 成对）
+        messages = all_messages[:1] + all_messages[start:]
         count = state.get(count_key, 0)
         result = chain.invoke({"messages": messages})
-        new_messages = messages + [result]
-        report = _extract_report(new_messages)
-        update = {"messages": new_messages, count_key: count + 1}
+        new_messages = all_messages + [result]
+        report = _extract_report([result] if not getattr(result, "tool_calls", None) else [])
+        update = {"messages": new_messages, count_key: count + 1, start_key: start}
         # 无工具调用 → 报告定稿；有工具调用 → 等下一轮回来看数据再写报告
         if not getattr(result, "tool_calls", None):
-            update[report_key] = report
+            update[report_key] = report if len(report.strip()) >= REPORT_MIN_LEN else "（分析失败：报告过短）"
         elif count + 1 >= max_tool_calls:
             # 达到调用上限：强制把最后内容当报告（防死循环）
             update[report_key] = report or "（数据不足，无法生成完整报告）"

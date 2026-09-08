@@ -145,7 +145,8 @@ def run_live_analysis(ticker: str, date: str, mock_llm=None):
     """Live 模式：真实 12 智能体流水线（在历史时点上重放）。"""
     from stockflow.graph.trading_graph import TradingGraph
     from stockflow.config import build_config
-    config = build_config(research_depth=2)  # 基础档：完整分析师+记忆，控成本
+    # depth=3：风险辩论 2 轮（depth=2 时辩手各陈词一次无交锋，输入质量差）
+    config = build_config(research_depth=3)
     if mock_llm is not None:
         ta = TradingGraph(config=config, llm_quick=mock_llm(), llm_deep=mock_llm())
     else:

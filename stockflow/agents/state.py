@@ -39,6 +39,11 @@ class AgentState(MessagesState):
     news_tool_call_count: int
     fundamentals_tool_call_count: int
     social_tool_call_count: int
+    # 各分析师消息分段的起始索引（v0.2.4 消息隔离：分析师只读自己的 ReAct 轮次）
+    market_tool_call_count_start: int
+    news_tool_call_count_start: int
+    fundamentals_tool_call_count_start: int
+    social_tool_call_count_start: int
 
     # 第二阶段：多空辩论 → 研究经理裁决
     investment_debate_state: InvestDebateState

@@ -173,7 +173,16 @@ def create_risk_manager(llm: BaseChatModel, config: Optional[dict] = None) -> Ca
     n_samples = max(1, int(config.get("voting_samples", 3)))
     structured = config.get("structured_decision", True)
 
-    def build_prompt(state: dict) -> str:
+    # 自洽性投票的采样间扰动（v0.2.4）：同 prompt + 低温采样必然全票一致，
+    # agreement 恒 1.0 → 投票机制与所有 agreement 相关过滤全部空转。
+    # 给每次采样一个不同的裁决视角，制造真实的独立性。
+    _SAMPLE_PERSPECTIVES = (
+        "【本次采样视角：中性复核】以局外人视角复核全部证据，不预设方向。",
+        "【本次采样视角：风险优先】优先证伪——先假设交易方案是错的，找出最强反证后再裁决。",
+        "【本次采样视角：趋势优先】优先验证趋势与动量证据是否成立，注意左侧逆势信号的陷阱。",
+    )
+
+    def build_prompt(state: dict, perspective: str = "") -> str:
         debate = state.get("risk_debate_state") or {}
         reports = gather_reports(state)
         # 市况感知（增强）：裁决前先看大盘环境，决定动量/均值回归权重
@@ -182,7 +191,14 @@ def create_risk_manager(llm: BaseChatModel, config: Optional[dict] = None) -> Ca
         if config.get("regime_aware", True):
             try:
                 from stockflow.dataflows.akshare_source import get_market_regime
-                regime = get_market_regime(as_of=state.get("trade_date")) + "\n\n"
+                as_of = state.get("trade_date")
+                if not as_of:  # 回测模式必须带日期，缺失即视为配置错误，宁可不给市况也不给实时
+                    import logging
+                    logging.getLogger("stockflow").warning("regime 注入缺少 trade_date，跳过市况（防前视）")
+                else:
+                    regime = get_market_regime(as_of=as_of) + "\n"
+                    regime = regime.replace("【A股市场整体环境】",
+                                             f"【A股市场整体环境（截至 {as_of} 的市况，非实时）】") + "\n"
             except Exception:
                 regime = ""
         prompt = (
@@ -191,6 +207,7 @@ def create_risk_manager(llm: BaseChatModel, config: Optional[dict] = None) -> Ca
             f"【交易员的方案】\n{state.get('trader_investment_plan', '')}\n\n"
             f"【风险辩论记录（激进/保守/中性三方）】\n{debate.get('history', '') or '（无辩论记录）'}\n\n"
             f"【分析师报告】\n{reports}\n\n"
+            f"{perspective}\n"
             "任务：\n"
             "1. 总结三位风险辩手最有力的观点；\n"
             "2. 先结合上方【A股市场整体环境】判断当前市况（趋势市/震荡市/弱市），"
@@ -205,9 +222,9 @@ def create_risk_manager(llm: BaseChatModel, config: Optional[dict] = None) -> Ca
             prompt += "\n\n" + DECISION_SCHEMA_HINT
         return prompt
 
-    def sample_once(state: dict) -> Optional[dict]:
+    def sample_once(state: dict, perspective: str = "") -> Optional[dict]:
         """采样一次：调 LLM → 优先解析 JSON，失败则正则提取。"""
-        prompt = build_prompt(state)
+        prompt = build_prompt(state, perspective)
         try:
             response = llm.invoke(prompt)
             text = response.content if isinstance(response.content, str) else str(response.content)
@@ -217,24 +234,31 @@ def create_risk_manager(llm: BaseChatModel, config: Optional[dict] = None) -> Ca
             return None
         parsed = parse_decision_json(text)
         if parsed is None:
-            # 降级：从正文用正则提取
+            # 降级：从正文用正则提取；置信度尽量从正文提取，不再拍脑袋 0.5
             m = re.search(r"最终交易决策[:：]?\s*\**\s*(买入|持有|卖出)", text)
             if m:
+                conf_m = re.search(r"置信度[:：]?\s*(0?\.[0-9]+|[01](?:\.0+)?)", text)
                 parsed = {"action": m.group(1), "target_price": None,
-                          "confidence": 0.5, "risk_score": 0.5,
-                          "reasoning": text[:200]}
+                          "confidence": float(conf_m.group(1)) if conf_m else 0.5,
+                          "risk_score": 0.5,
+                          "reasoning": text[:200], "degraded": True}
             else:
-                parsed = None
+                return None  # 解析彻底失败：跳过本采样（不进投票列表）
         return parsed, text
 
     def node(state: dict) -> dict:
         n = n_samples if voting_enabled else 1
         parsed_list, texts = [], []
-        for _ in range(n):
-            result = sample_once(state)
+        for i in range(n):
+            perspective = (_SAMPLE_PERSPECTIVES[i % len(_SAMPLE_PERSPECTIVES)]
+                            if n > 1 else "")
+            result = sample_once(state, perspective)
             if result is None:
                 continue
             parsed, text = result
+            if parsed.get("degraded") and n > 1:
+                # 降级解析的样本不参与投票（拍脑袋/半拍脑袋值污染中位数），仅最后兜底
+                continue
             parsed_list.append(parsed)
             texts.append(text)
 

@@ -178,20 +178,16 @@ class TradingGraph:
         # 中的买入仅 4 中，000858 全部反向）。下行趋势中强制拦截"买入"。
         decision = self._trend_guard(ticker, trade_date, decision)
 
-        # 置信度过滤 + 分级仓位（64样本回测验证：conf>=0.75 准确率 52.2%，策略收益 +0.87%/5日，
-        # 相对不过滤(44.7%/-0.17%)单调改善 —— 置信度是真实信号而非噪声）
+        # 置信度过滤 + 分级仓位。
+        # 注意：绝对 conf 阈值的历史"标定"（64样本 conf>=0.75 → 52.2%）在另一批 32
+        # 样本上完全无区分度，反事实检验 conf<0.65 拦截在两批上方向相反（+4pt/-8pt）
+        # ——样本内噪声拟合，已回滚为仅打标不改 action；agreement 在投票扰动修复
+        # （v0.2.4）后才有区分度。仓位分级仅作参考输出。
         decision["suggested_position"] = position_size(decision)
-        low_conf = (decision["action"] != "持有"
-                    and decision.get("confidence", 0.5) < 0.70
-                    and decision.get("agreement", 1.0) < 1.0)
-        if low_conf:
-            # 低置信度 + 低一致率的出手降级为持有（v0.2.2 只打标不执行，回测显示
-            # 19 个"观望"样本仍按买入统计，自相矛盾）
-            decision["action_original"] = decision["action"]
-            decision["action"] = "持有"
+        if (decision["action"] != "持有"
+                and decision.get("confidence", 0.5) < 0.65):
+            # 低置信度出手：不改 action（历史验证改了反而更差），只显式标注
             decision["low_confidence_flag"] = True
-            decision["reasoning"] = (f"[低置信度拦截 conf={decision.get('confidence')}"
-                                     f" agree={decision.get('agreement')}] " + decision.get("reasoning", ""))
         self._save_results(ticker, trade_date, final_state, decision)
         return final_state, decision
 
