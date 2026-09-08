@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>StockFlow-CN · 多智能体A股分析</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/klinecharts@9.8.12/dist/umd/klinecharts.min.js"></script>
+<script>
+// klinecharts 兜底：jsdelivr 失败时用 unpkg
+if (typeof window.klinecharts === "undefined") {
+  document.write('<script src="https://unpkg.com/klinecharts@9/dist/umd/klinecharts.min.js"><\/script>');
+}
+</script>
+<style>
+  :root {
+    --bg: #0b1120; --panel: #111a2e; --panel2: #17233d; --border: #223154;
+    --text: #e2e8f0; --muted: #8395b5; --accent: #38bdf8; --accent2: #6366f1;
+    --buy: #22c55e; --sell: #ef4444; --hold: #eab308;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
+  .container { max-width: 1100px; margin: 0 auto; padding: 20px 16px 80px; }
+  .nav { display: flex; align-items: center; justify-content: space-between; padding: 14px 0; border-bottom: 1px solid var(--border); margin-bottom: 24px; }
+  .brand { font-size: 20px; font-weight: 700; }
+  .brand span { color: var(--accent); }
+  .token-box { font-size: 12px; color: var(--muted); background: var(--panel); border: 1px solid var(--border); padding: 6px 10px; border-radius: 8px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 20px; margin-bottom: 18px; }
+  .card h2 { font-size: 15px; color: var(--accent); margin-bottom: 14px; letter-spacing: .5px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .row > * { flex: 1; min-width: 160px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  input, select { width: 100%; padding: 9px 11px; background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; color: var(--text); font-size: 14px; outline: none; }
+  input:focus, select:focus { border-color: var(--accent); }
+  button { cursor: pointer; border: none; border-radius: 9px; padding: 10px 18px; font-size: 14px; font-weight: 600; background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; width: 100%; margin-top: 12px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost { background: var(--panel2); border: 1px solid var(--border); color: var(--muted); font-weight: 400; }
+  .decision-hero { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
+  .action-badge { font-size: 30px; font-weight: 800; padding: 14px 28px; border-radius: 16px; }
+  .action-badge.buy { background: rgba(34,197,94,.15); color: var(--buy); border: 1px solid var(--buy); }
+  .action-badge.sell { background: rgba(239,68,68,.15); color: var(--sell); border: 1px solid var(--sell); }
+  .action-badge.hold { background: rgba(234,179,8,.15); color: var(--hold); border: 1px solid var(--hold); }
+  .metric { text-align: center; }
+  .metric .num { font-size: 22px; font-weight: 700; }
+  .metric .lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .bar { height: 7px; background: var(--panel2); border-radius: 4px; overflow: hidden; margin-top: 6px; }
+  .bar > i { display: block; height: 100%; border-radius: 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .tag { padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+  .tag.buy { color: var(--buy); background: rgba(34,197,94,.12); }
+  .tag.sell { color: var(--sell); background: rgba(239,68,68,.12); }
+  .tag.hold { color: var(--hold); background: rgba(234,179,8,.12); }
+  .tabs { display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }
+  .tabs button { width: auto; margin: 0; padding: 7px 14px; background: var(--panel2); color: var(--muted); border: 1px solid var(--border); font-size: 13px; }
+  .tabs button.active { color: #fff; background: linear-gradient(135deg, var(--accent), var(--accent2)); border: none; }
+  .report-body { font-size: 13.5px; line-height: 1.75; white-space: pre-wrap; max-height: 480px; overflow-y: auto; padding-right: 6px; }
+  .report-body::-webkit-scrollbar { width: 6px; }
+  .report-body::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+  #kline { width: 100%; height: 320px; }
+  .status-running { color: var(--accent); }
+  .status-failed { color: var(--sell); }
+  .empty { color: var(--muted); text-align: center; padding: 30px 0; font-size: 13px; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.6; }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .foot { text-align: center; color: var(--muted); font-size: 11px; margin-top: 30px; line-height: 1.7; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+// Babel in-browser 编译 JSX 并执行（classic runtime：浏览器里没有模块系统，
+// automatic runtime 会输出 import 语句导致 SyntaxError）
+window.addEventListener("DOMContentLoaded", function () {
+  var src = document.querySelector("script[type='text/babel']");
+  if (!src) return;
+  try {
+    var out = Babel.transform(src.textContent,
+      { presets: [["react", { runtime: "classic" }]] }).code;
+    var s = document.createElement("script");
+    s.textContent = out;
+    document.body.appendChild(s);
+  } catch (e) {
+    console.error("Babel transform failed:", e);
+    document.getElementById("root").innerHTML =
+      "<div style='color:#ef4444;padding:20px'>页面编译失败: " + e.message + "</div>";
+  }
+});
+</script>
+<script type="text/babel">
+
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ---------- 工具 ----------
+const qs = new URLSearchParams(location.search);
+const TOKEN = qs.get("token") || Math.random().toString(36).slice(2, 12);
+if (!qs.get("token")) history.replaceState(null, "", `?token=${TOKEN}`);
+const api = {
+  get: (p) => fetch(`/api${p}`).then(r => r.json()),
+  post: (p, body) => fetch(`/api${p}`, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)}).then(async r => { const j = await r.json(); if (!r.ok) throw new Error(j.detail || r.statusText); return j; }),
+};
+
+const ACTION_LABEL = {"买入": "buy", "持有": "hold", "卖出": "sell"};
+
+function fmtConf(c) { return c == null ? "-" : `${(c*100).toFixed(0)}%`; }
+
+// ---------- 组件 ----------
+function Nav({ historyCount }) {
+  const [copied, setCopied] = useState(false);
+  const link = location.origin + location.pathname + `?token=${TOKEN}`;
+  return (
+    <div className="nav">
+      <div className="brand">Stock<span>Flow</span>-CN</div>
+      <div className="row" style={{gap: 8, alignItems: "center"}}>
+        <div className="token-box" title="点击复制专属链接"
+             onClick={() => { navigator.clipboard.writeText(link); setCopied(true); setTimeout(()=>setCopied(false), 1500); }}
+             style={{cursor: "pointer"}}>
+          我的专属链接: {TOKEN} {copied ? "✓ 已复制" : "⧉"}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function LLMConfig({ configured, onSaved }) {
+  const saved = JSON.parse(sessionStorage.getItem("sf_llm") || "null");
+  const [form, setForm] = useState(saved || { provider: "glm", api_key: "", quick_model: "", deep_model: "" });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+  const save = async () => {
+    setBusy(true); setErr(null);
+    try {
+      const body = {...form};
+      if (!body.api_key) throw new Error("请填写 API key");
+      await api.post(`/session/${TOKEN}/llm-config`, body);
+      sessionStorage.setItem("sf_llm", JSON.stringify({...form, api_key: ""}));
+      onSaved();
+    } catch (e) { setErr(e.message); }
+    setBusy(false);
+  };
+  return (
+    <div className="card">
+      <h2>① 配置你的 AI 引擎（仅本次会话，不保存到服务器）</h2>
+      <div className="row">
+        <div>
+          <label>提供商</label>
+          <select value={form.provider} onChange={e=>setForm({...form, provider:e.target.value})}>
+            <option value="glm">智谱 GLM</option>
+            <option value="deepseek">DeepSeek</option>
+            <option value="openai">OpenAI</option>
+            <option value="qwen">阿里通义</option>
+          </select>
+        </div>
+        <div style={{flex: 2}}>
+          <label>API Key（仅内存中使用）</label>
+          <input type="password" value={form.api_key} placeholder="sk-..." onChange={e=>setForm({...form, api_key:e.target.value})}/>
+        </div>
+      </div>
+      <div className="row" style={{marginTop: 10}}>
+        <div>
+          <label>快速模型（可选，默认 glm-4-flash）</label>
+          <input value={form.quick_model} placeholder="glm-4-flash" onChange={e=>setForm({...form, quick_model:e.target.value})}/>
+        </div>
+        <div>
+          <label>深度模型（可选，默认 glm-4-plus）</label>
+          <input value={form.deep_model} placeholder="glm-4-plus" onChange={e=>setForm({...form, deep_model:e.target.value})}/>
+        </div>
+      </div>
+      <button onClick={save} disabled={busy || !form.api_key}>{busy ? "保存中..." : (configured ? "已配置 · 更新" : "保存配置")}</button>
+      {err && <div className="hint" style={{color:"var(--sell)"}}>{err}</div>}
+      <div className="hint">🔑 你的 key 只保存在服务器内存 + 你的浏览器 sessionStorage，刷新后服务端不残留。智谱 key 可在 open.bigmodel.cn 免费申请（glm-4-flash 免费）。</div>
+    </div>
+  );
+}
+
+function Gauge({ label, value, color, max = 1 }) {
+  const pct = Math.max(0, Math.min(1, (value||0)/max));
+  return (
+    <div className="metric">
+      <div className="num" style={{color}}>{fmtConf(value)}</div>
+      <div className="lbl">{label}</div>
+      <div className="bar"><i style={{width: pct*100+"%", background: color}}/></div>
+    </div>
+  );
+}
+
+function DecisionCard({ decision, ticker, date }) {
+  const cls = ACTION_LABEL[decision.action] || "hold";
+  const pos = decision.suggested_position || "";
+  return (
+    <div className="card">
+      <h2>③ 最终决策 · {ticker} @ {date || "今天"}</h2>
+      <div className="decision-hero">
+        <div className={`action-badge ${cls}`}>{decision.action}</div>
+        <Gauge label="置信度" value={decision.confidence} color="var(--accent)"/>
+        <Gauge label="风险评分" value={decision.risk_score} color="var(--sell)"/>
+        <Gauge label="投票一致率" value={decision.agreement} color="var(--accent2)"/>
+      </div>
+      {decision.low_confidence_flag && <div className="hint" style={{color:"var(--hold)"}}>⚠ 低置信度信号（confidence &lt; 0.65），建议谨慎参考</div>}
+      {pos && <div className="hint">仓位建议: {pos}</div>}
+      <div className="hint">理由: {decision.reasoning}</div>
+    </div>
+  );
+}
+
+function KLine({ ticker }) {
+  const ref = useRef(null);
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    if (!ref.current || !window.klinecharts) return;
+    const chart = klinecharts.init(ref.current);
+    api.get(`/quote/${ticker}`).then(j => {
+      // 解析 market_data 文本里的近10日行情 → K线数据
+      const rows = [];
+      const re = /(\d{4}-\d{2}-\d{2})\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/g;
+      const text = j.market_data || "";
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        rows.push({
+          timestamp: new Date(m[1]).getTime(),
+          open: +m[2], close: +m[3], high: +m[4], low: +m[5],
+        });
+      }
+      if (rows.length) { chart.applyNewData(rows.sort((a,b)=>a.timestamp-b.timestamp)); setReady(true); }
+    }).catch(()=>{});
+    return () => chart.destroy();
+  }, [ticker]);
+  return (
+    <div className="card">
+      <h2>K线 · {ticker}（近10日，前复权）</h2>
+      <div ref={ref} id="kline" style={{display: ready ? "block" : "none"}}/>
+      {!ready && <div className="empty">行情加载中…（数据源：腾讯行情）</div>}
+    </div>
+  );
+}
+
+const REPORT_TITLES = {
+  market_report: "📈 技术面分析", fundamentals_report: "💰 基本面分析",
+  news_report: "📰 新闻分析", sentiment_report: "🌡 市场情绪",
+  investment_plan: "⚖ 研究经理裁决", trader_investment_plan: "🎯 交易员方案",
+  final_trade_decision: "🧾 最终决策全文",
+};
+
+function Reports({ reports }) {
+  const keys = Object.keys(reports).filter(k => reports[k] && reports[k].length > 10);
+  const [tab, setTab] = useState(keys[0]);
+  if (!keys.length) return <div className="empty">暂无报告</div>;
+  return (
+    <div className="card">
+      <h2>④ 完整分析报告</h2>
+      <div className="tabs">
+        {keys.map(k => (
+          <button key={k} className={tab===k ? "active" : ""} onClick={()=>setTab(k)}>{REPORT_TITLES[k] || k}</button>
+        ))}
+      </div>
+      <div className="report-body">{reports[tab]}</div>
+    </div>
+  );
+}
+
+function History({ items, onOpen }) {
+  return (
+    <div className="card">
+      <h2>⑤ 我的历史决策（仅自己可见）</h2>
+      {items.length === 0 ? <div className="empty">还没有分析记录</div> : (
+        <table>
+          <thead><tr><th>时间</th><th>股票</th><th>决策</th><th>置信度</th><th>一致率</th><th></th></tr></thead>
+          <tbody>
+            {items.map((it, i) => (
+              <tr key={i}>
+                <td>{it.created_at}</td>
+                <td>{it.ticker}</td>
+                <td><span className={`tag ${ACTION_LABEL[it.action] || "hold"}`}>{it.action}</span></td>
+                <td>{fmtConf(it.confidence)}</td>
+                <td>{fmtConf(it.agreement)}</td>
+                <td><button className="ghost" style={{width:"auto", margin:0, padding:"4px 10px"}} onClick={()=>onOpen(it.task_id)}>查看</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
+function App() {
+  const [configured, setConfigured] = useState(false);
+  const [task, setTask] = useState(null);       // {task_id, status, decision...}
+  const [reports, setReports] = useState(null);
+  const [history, setHistory] = useState([]);
+  const [ticker, setTicker] = useState("");
+  const [busy, setBusy] = useState(false);
+  const pollRef = useRef(null);
+
+  const refreshHistory = useCallback(() => {
+    api.get(`/history/${TOKEN}`).then(j => setHistory(j.items)).catch(()=>{});
+  }, []);
+  const refreshSession = useCallback(() => {
+    api.get(`/session/${TOKEN}`).then(j => setConfigured(j.configured)).catch(()=>{});
+  }, []);
+
+  useEffect(() => { refreshSession(); refreshHistory(); }, []);
+
+  const pollTask = useCallback((taskId) => {
+    if (pollRef.current) clearInterval(pollRef.current);
+    pollRef.current = setInterval(async () => {
+      try {
+        const t = await api.get(`/task/${TOKEN}/${taskId}`);
+        setTask(t);
+        if (t.status === "done") {
+          clearInterval(pollRef.current);
+          const rep = await api.get(`/report/${TOKEN}/${taskId}`);
+          setReports(rep.reports);
+          refreshHistory();
+        } else if (t.status === "failed") {
+          clearInterval(pollRef.current);
+        }
+      } catch (e) { clearInterval(pollRef.current); }
+    }, 3000);
+  }, []);
+
+  const submit = async () => {
+    const t = ticker.trim();
+    if (!/^\d{6}$/.test(t)) { alert("请输入 6 位 A 股代码，如 600036"); return; }
+    setBusy(true); setReports(null);
+    try {
+      const r = await api.post(`/analyze/${TOKEN}`, { ticker: t });
+      setTask({ task_id: r.task_id, status: "running", ticker: t });
+      pollTask(r.task_id);
+    } catch (e) { alert(e.message); }
+    setBusy(false);
+  };
+
+  const openHistory = async (taskId) => {
+    const rep = await api.get(`/report/${TOKEN}/${taskId}`);
+    setReports(rep.reports);
+    const t = await api.get(`/task/${TOKEN}/${taskId}`);
+    setTask(t);
+  };
+
+  return (
+    <div className="container">
+      <Nav/>
+      {!configured && <LLMConfig configured={configured} onSaved={()=>{setConfigured(true);}}/>}
+      <div className="card">
+        <h2>② 发起分析（12 个 AI 智能体协作，约 2-5 分钟）</h2>
+        <div className="row">
+          <div style={{flex: 2}}>
+            <label>A 股代码</label>
+            <input value={ticker} placeholder="如 600036（招商银行）" onChange={e=>setTicker(e.target.value)} onKeyDown={e=>e.key==="Enter"&&submit()}/>
+          </div>
+        </div>
+        <button onClick={submit} disabled={busy || !configured || (task && task.status==="running")}>
+          {task && task.status === "running" ? <span className="spinner"/> : "🚀 "}
+          {task && task.status === "running" ? "多智能体分析中…" : "开始分析"}
+        </button>
+        {!configured && <div className="hint" style={{color:"var(--hold)"}}>请先在上方配置 API key</div>}
+        <div className="hint">流程：4 个分析师（带数据工具）→ 多空辩论 → 研究经理 → 交易员 → 风险三方辩论 → 风险经理裁决。本工具输出仅用于研究参考，不构成投资建议。</div>
+      </div>
+
+      {task && task.status === "failed" && (
+        <div className="card"><h2 className="status-failed">❌ 分析失败</h2><div className="hint">{task.error}</div></div>
+      )}
+      {task && task.status === "done" && task.decision && (
+        <>
+          <DecisionCard decision={task.decision} ticker={task.ticker}/>
+          <KLine ticker={task.ticker}/>
+          {reports && <Reports reports={reports}/>}
+        </>
+      )}
+
+      <History items={history} onOpen={openHistory}/>
+      <div className="foot">StockFlow-CN · 复刻 TradingAgents-CN 架构的多智能体 A 股分析框架<br/>
+      你的 API key 与分析记录仅存于服务器内存（重启清空），历史仅本链接可见 · 数据源：腾讯行情/AKShare</div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
