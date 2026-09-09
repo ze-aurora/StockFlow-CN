@@ -18,6 +18,7 @@
 
 import ipaddress
 import logging
+import os
 import re
 import secrets
 import threading
@@ -158,6 +159,10 @@ def _run_analysis(task_id: str, token: str, ticker: str, trade_date: Optional[st
                 config["quick_think_llm"] = llm_cfg["quick_model"]
             if llm_cfg.get("deep_model"):
                 config["deep_think_llm"] = llm_cfg["deep_model"]
+            elif os.environ.get("SF_DEEP_MODEL"):
+                # 服务器级降级开关：默认 deep 档（glm-4-plus）余额耗尽时，
+                # 设 SF_DEEP_MODEL=glm-4-flash 让整站跑在免费档（用户显式选择优先）
+                config["deep_think_llm"] = os.environ["SF_DEEP_MODEL"]
             if trade_date is None:
                 trade_date = dt.date.today().isoformat()
 
