@@ -68,6 +68,8 @@ _SESSIONS: Dict[str, dict] = {}
 _LOCK = threading.Lock()
 # 任务表：task_id → {token, status, decision, reports, error}。全部内存。
 _TASKS: Dict[str, dict] = {}
+# 批次表：batch_id → {token, items[], status}。全部内存。
+_BATCHES: Dict[str, dict] = {}
 # 分析线程池：单用户排队串行（避免 API key 并发限流），全局并发 4
 _EXECUTOR = ThreadPoolExecutor(max_workers=4)
 # 用户内串行队列：token → 锁
@@ -112,6 +114,12 @@ def _gc_loop():
                              > timedelta(hours=TASK_TTL_HOURS)]
             for k in expired_tasks:
                 _TASKS.pop(k, None)
+            expired_batches = [k for k, v in _BATCHES.items()
+                               if v["status"] == "done"
+                               and now - datetime.fromisoformat(v["created_at"])
+                               > timedelta(hours=TASK_TTL_HOURS)]
+            for k in expired_batches:
+                _BATCHES.pop(k, None)
 
 
 _gc_thread = threading.Thread(target=_gc_loop, daemon=True)
@@ -343,12 +351,348 @@ def quote(ticker: str):
         raise HTTPException(502, "行情获取失败，请稍后重试")
 
 
+# ---------- 自选股（token 内存） ----------
+class WatchlistBody(BaseModel):
+    ticker: str
+
+
+@app.get("/api/watchlist/{token}")
+def watchlist_get(token: str):
+    """自选股列表：[{ticker, added_at}] + 每只的实时涨跌快照。"""
+    import datetime as dt
+    from stockflow.dataflows.akshare_source import _fetch_ohlc_tencent
+    s = _existing_session(token)
+    items = list(s.get("watchlist", []))
+    out = []
+    today = dt.date.today().isoformat()
+    for it in items:
+        t = it["ticker"]
+        snap = {"ticker": t, "added_at": it["added_at"], "name": None,
+                "price": None, "chg_pct": None}
+        try:
+            # 腾讯实时行情：轻量 HTTP 拉（60s 级缓存可后续加）
+            import requests
+            symbol = ("sh" if t.startswith(("6", "9")) else "sz") + t
+            r = requests.get(f"https://qt.gtimg.cn/q={symbol}",
+                             headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+            parts = r.content.decode("gbk", errors="ignore").split("~")
+            if len(parts) > 40 and parts[3] and parts[4]:
+                snap["name"] = parts[1]
+                snap["price"] = float(parts[3])
+                snap["chg_pct"] = (float(parts[3]) / float(parts[4]) - 1) * 100
+        except Exception:
+            pass  # 单只失败不影响整表
+        out.append(snap)
+    return {"items": out}
+
+
+@app.post("/api/watchlist/{token}")
+def watchlist_add(token: str, body: WatchlistBody):
+    s = _existing_session(token)
+    t = body.ticker.strip()
+    if not (len(t) == 6 and t.isdigit()):
+        raise HTTPException(400, f"不是有效的 A 股代码: {t!r}")
+    with _LOCK:
+        wl = s.setdefault("watchlist", [])
+        if any(w["ticker"] == t for w in wl):
+            return {"ok": True, "dup": True}
+        wl.append({"ticker": t, "added_at": datetime.now().isoformat(timespec="seconds")})
+        if len(wl) > 50:
+            s["watchlist"] = wl[-50:]
+    return {"ok": True}
+
+
+@app.delete("/api/watchlist/{token}/{ticker}")
+def watchlist_remove(token: str, ticker: str):
+    s = _existing_session(token)
+    with _LOCK:
+        s["watchlist"] = [w for w in s.get("watchlist", []) if w["ticker"] != ticker]
+    return {"ok": True}
+
+
+# ---------- 市场概览（公开数据） ----------
+@app.get("/api/market-overview")
+def market_overview():
+    """大盘概览：上证指数点位/涨跌 + 市况判读（公共缓存，无用户数据）。"""
+    import datetime as dt
+    from stockflow.dataflows.akshare_source import get_market_regime
+    today = dt.date.today().isoformat()
+    try:
+        regime = get_market_regime(as_of=today)
+        import requests
+        r = requests.get("https://qt.gtimg.cn/q=sh000001",
+                         headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        parts = r.content.decode("gbk", errors="ignore").split("~")
+        price, prev = float(parts[3]), float(parts[4])
+        return {
+            "ok": True,
+            "index": {"name": "上证指数", "price": price,
+                      "prev_close": prev, "chg_pct": round((price / prev - 1) * 100, 2)},
+            "regime": regime,
+        }
+    except Exception as e:
+        import logging
+        logging.getLogger("stockflow").warning("market_overview 失败: %s", _scrub(str(e)))
+        raise HTTPException(502, "行情获取失败，请稍后重试")
+
+
 @app.post("/api/session/{token}/reset")
 def reset_session(token: str):
-    """手动清空会话（key + 历史）。"""
+    """手动清空会话（key + 历史 + 自选 + 模拟账户）。"""
     with _LOCK:
         _SESSIONS.pop(token, None)
         for tid in [t for t, v in _TASKS.items() if v["token"] == token]:
             _TASKS.pop(tid, None)
         _USER_LOCKS.pop(token, None)
     return {"ok": True}
+
+
+# ---------- 批量分析（B1） ----------
+class BatchBody(BaseModel):
+    tickers: list[str]          # 6 位代码列表（≤10）
+    title: str = ""
+
+
+@app.post("/api/batch/{token}")
+def batch_analyze(token: str, body: BatchBody):
+    """批量分析：串行逐只跑完整流水线（用户锁天然串行），前端轮询批次进度。"""
+    s = _existing_session(token)
+    if not s["llm"]:
+        raise HTTPException(400, "请先配置 LLM API key")
+    tickers = [t.strip() for t in body.tickers if t.strip()]
+    tickers = [t for t in tickers if len(t) == 6 and t.isdigit()]
+    invalid = [t for t in body.tickers if t.strip() and not (len(t.strip()) == 6 and t.strip().isdigit())]
+    if not tickers:
+        raise HTTPException(400, "没有有效的 6 位 A 股代码")
+    if len(tickers) > 10:
+        tickers = tickers[:10]
+    batch_id = uuid.uuid4().hex[:12]
+    _BATCHES[batch_id] = {
+        "token": token, "title": body.title or f"批量分析 {len(tickers)} 只",
+        "status": "running", "items": [
+            {"ticker": t, "status": "pending", "task_id": None,
+             "action": None, "confidence": None} for t in tickers],
+        "invalid": invalid, "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    # 复用单股任务机制：逐只 submit（用户锁保证串行），完成后回写批次项
+    def _chain():
+        b = _BATCHES[batch_id]
+        for item in b["items"]:
+            try:
+                task_id = uuid.uuid4().hex[:12]
+                _TASKS[task_id] = {"token": token, "status": "running", "ticker": item["ticker"],
+                                   "created_at": datetime.now().isoformat(timespec="seconds")}
+                item["task_id"] = task_id
+                item["status"] = "running"
+                _run_analysis(task_id, token, item["ticker"], None)
+                task = _TASKS.get(task_id, {})
+                item["status"] = task.get("status", "failed")
+                item["action"] = (task.get("decision") or {}).get("action")
+                item["confidence"] = (task.get("decision") or {}).get("confidence")
+            except Exception as e:
+                item["status"] = "failed"
+                item["error"] = _scrub(str(e))[:200]
+        b["status"] = "done"
+    _EXECUTOR.submit(_chain)
+    return {"batch_id": batch_id, "n": len(tickers), "invalid": invalid}
+
+
+@app.get("/api/batch/{token}/{batch_id}")
+def batch_status(token: str, batch_id: str):
+    b = _BATCHES.get(batch_id)
+    if b is None or b["token"] != token:
+        raise HTTPException(404, "批次不存在")
+    return {"batch_id": batch_id, "title": b["title"], "status": b["status"],
+            "invalid": b["invalid"], "created_at": b["created_at"],
+            "items": b["items"],
+            "done_count": sum(1 for i in b["items"] if i["status"] in ("done", "failed"))}
+
+
+# ---------- 模拟交易 + 决策胜率闭环（D1 + D3） ----------
+_PAPER_INIT_CASH = 1_000_000.0
+
+
+def _get_account(s: dict) -> dict:
+    """确保会话有账户结构：cash/positions/orders/decisions。"""
+    if "account" not in s:
+        s["account"] = {
+            "cash": _PAPER_INIT_CASH,
+            "positions": {},   # ticker -> {qty, avg_cost, bought_at, analysis_id}
+            "orders": [],      # {time, side, ticker, qty, price, note, analysis_id}
+            "decisions": [],   # {time, ticker, action, confidence, target_price, price_then, analysis_id}
+        }
+    return s["account"]
+
+
+def _realtime_price(ticker: str) -> float:
+    import requests
+    symbol = ("sh" if ticker.startswith(("6", "9")) else "sz") + ticker
+    r = requests.get(f"https://qt.gtimg.cn/q={symbol}",
+                     headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+    parts = r.content.decode("gbk", errors="ignore").split("~")
+    return float(parts[3])
+
+
+class OrderBody(BaseModel):
+    ticker: str
+    side: str                    # buy / sell
+    qty: int
+    analysis_id: Optional[str] = None   # 关联的 AI 分析任务
+
+
+@app.get("/api/paper/{token}")
+def paper_account(token: str):
+    """模拟账户：现金/持仓/订单流（现价实时估值）。"""
+    s = _existing_session(token)
+    acc = _get_account(s)
+    positions = []
+    market_value = 0.0
+    for t, p in acc["positions"].items():
+        try:
+            price = _realtime_price(t)
+        except Exception:
+            price = p["avg_cost"]
+        value = price * p["qty"]
+        market_value += value
+        pnl = (price - p["avg_cost"]) * p["qty"]
+        positions.append({"ticker": t, "qty": p["qty"], "avg_cost": p["avg_cost"],
+                          "price": round(price, 2), "market_value": round(value, 2),
+                          "pnl": round(pnl, 2), "pnl_pct": round((price / p["avg_cost"] - 1) * 100, 2),
+                          "analysis_id": p.get("analysis_id"),
+                          "name": _ticker_name(t)})
+    positions.sort(key=lambda x: -x["market_value"])
+    return {
+        "cash": round(acc["cash"], 2),
+        "market_value": round(market_value, 2),
+        "total_assets": round(acc["cash"] + market_value, 2),
+        "init_cash": _PAPER_INIT_CASH,
+        "total_return_pct": round((acc["cash"] + market_value) / _PAPER_INIT_CASH * 100 - 100, 2),
+        "positions": positions,
+        "orders": list(reversed(acc["orders"]))[:50],
+    }
+
+
+_NAME_CACHE: Dict[str, str] = {}
+
+
+def _ticker_name(ticker: str) -> Optional[str]:
+    """腾讯行情返回的股票名（进程内存缓存）。"""
+    if ticker in _NAME_CACHE:
+        return _NAME_CACHE[ticker]
+    try:
+        import requests
+        symbol = ("sh" if ticker.startswith(("6", "9")) else "sz") + ticker
+        r = requests.get(f"https://qt.gtimg.cn/q={symbol}",
+                         headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        name = r.content.decode("gbk", errors="ignore").split("~")[1]
+        _NAME_CACHE[ticker] = name
+        return name
+    except Exception:
+        return None
+
+
+@app.post("/api/paper/{token}/order")
+def paper_order(token: str, body: OrderBody):
+    """虚拟下单：市价即时成交（腾讯实时价），买入足额校验，卖出持仓校验。
+    A股 T+1：当日买入不可当日卖出（简化为按 bought_at 日期判断）。"""
+    s = _existing_session(token)
+    acc = _get_account(s)
+    t = body.ticker.strip()
+    if not (len(t) == 6 and t.isdigit()):
+        raise HTTPException(400, f"不是有效的 A 股代码: {t!r}")
+    if body.qty <= 0:
+        raise HTTPException(400, "数量必须大于 0")
+    side = body.side.strip().lower()
+    if side not in ("buy", "sell"):
+        raise HTTPException(400, "side 必须是 buy 或 sell")
+    try:
+        price = _realtime_price(t)
+    except Exception:
+        raise HTTPException(502, "行情获取失败，稍后再试")
+
+    import datetime as dt
+    today = dt.date.today().isoformat()
+    with _LOCK:
+        if side == "buy":
+            cost = price * body.qty
+            if cost > acc["cash"]:
+                raise HTTPException(400, f"资金不足：需 {cost:,.0f} 元，可用 {acc['cash']:,.0f} 元")
+            acc["cash"] -= cost
+            p = acc["positions"].get(t)
+            if p:
+                total_qty = p["qty"] + body.qty
+                p["avg_cost"] = (p["avg_cost"] * p["qty"] + cost) / total_qty
+                p["qty"] = total_qty
+            else:
+                acc["positions"][t] = {"qty": body.qty, "avg_cost": price,
+                                       "bought_at": today, "analysis_id": body.analysis_id}
+        else:
+            p = acc["positions"].get(t)
+            if not p or p["qty"] < body.qty:
+                raise HTTPException(400, "持仓不足")
+            if p.get("bought_at") == today:
+                raise HTTPException(400, "A 股 T+1：当日买入的股票不可当日卖出")
+            acc["cash"] += price * body.qty
+            p["qty"] -= body.qty
+            if p["qty"] == 0:
+                acc["positions"].pop(t)
+        acc["orders"].append({
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "side": side, "ticker": t, "qty": body.qty, "price": round(price, 2),
+            "analysis_id": body.analysis_id,
+        })
+        if len(acc["orders"]) > 500:
+            acc["orders"] = acc["orders"][-500:]
+    return {"ok": True, "price": round(price, 2)}
+
+
+@app.get("/api/paper/{token}/track")
+def paper_track(token: str):
+    """决策跟踪：该用户所有 AI 决策 vs 实际走势的胜率统计（D3）。
+
+    规则（与 backtest.py 同口径）：买入且 5 日涨 > +1% → 赢；卖出且 5 日跌 < -1% → 赢；
+    持有不计入。历史决策来自 session["history"]，5 日收益用腾讯 K 线计算。
+    """
+    import datetime as dt
+    from stockflow.dataflows.akshare_source import _fetch_ohlc_tencent
+    s = _existing_session(token)
+    items = s.get("history", [])
+    judged, pending = [], []
+    for it in items:
+        if it.get("action") == "持有":
+            continue
+        rec = {"ticker": it["ticker"], "trade_date": it["trade_date"],
+               "action": it["action"], "confidence": it["confidence"],
+               "created_at": it["created_at"], "task_id": it["task_id"],
+               "ret_5d": None, "win": None}
+        try:
+            d = dt.date.fromisoformat(it["trade_date"])
+            end = (d + dt.timedelta(days=40)).isoformat()
+            df = _fetch_ohlc_tencent(("sh" if it["ticker"].startswith(("6", "9")) else "sz") + it["ticker"],
+                                     it["trade_date"], end, retries=2)
+            if df is None or df.empty:
+                pending.append(rec); continue
+            df = df.sort_values("日期")
+            dates = df["日期"].tolist()
+            if it["trade_date"] not in dates:
+                pending.append(rec); continue
+            i = dates.index(it["trade_date"])
+            if i + 5 < len(df):
+                ret5 = (df.iloc[i + 5]["收盘"] / df.iloc[i]["收盘"] - 1) * 100
+                rec["ret_5d"] = round(ret5, 2)
+                if it["action"] == "买入":
+                    rec["win"] = ret5 > 1.0
+                else:
+                    rec["win"] = ret5 < -1.0
+                judged.append(rec)
+            else:
+                pending.append(rec)
+        except Exception:
+            pending.append(rec)
+    wins = sum(1 for r in judged if r["win"])
+    stats = {
+        "n_total": len(items), "n_judged": len(judged), "n_pending": len(pending),
+        "n_win": wins, "win_rate_pct": round(wins / len(judged) * 100, 1) if judged else None,
+        "avg_ret_5d_pct": round(sum(r["ret_5d"] for r in judged) / len(judged), 2) if judged else None,
+    }
+    return {"stats": stats, "judged": list(reversed(judged)), "pending": pending}
