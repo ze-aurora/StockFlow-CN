@@ -67,11 +67,13 @@ def _fetch_ohlc_tencent(s: str, start: str, end: str, retries: int = 3):
     """腾讯行情备用源（web.ifzq.gtimg.cn，免费无 key，直连可达性好）。
 
     返回与 akshare stock_zh_a_hist 兼容的 DataFrame（中文列名），失败返回 None。
+    s 接受 '600036' 或 'sh600036'（兼容调用方传带前缀代码）。
     """
     import requests
 
-    symbol = ("sh" if s.startswith(("6", "9")) else
-              "bj" if s.startswith(("4", "8")) else "sz") + s
+    bare = s[2:] if s[:2].lower() in ("sh", "sz", "bj") else s  # 先剥掉调用方可能带的前缀
+    symbol = ("sh" if bare.startswith(("6", "9")) else
+              "bj" if bare.startswith(("4", "8")) else "sz") + bare
     url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
            f"param={symbol},day,{start},{end},640,qfq")
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}

@@ -70,6 +70,29 @@ _LOCK = threading.Lock()
 _TASKS: Dict[str, dict] = {}
 # 批次表：batch_id → {token, items[], status}。全部内存。
 _BATCHES: Dict[str, dict] = {}
+
+
+def _parse_debate(debate: dict, speakers: tuple) -> list:
+    """把共享 history 文本（"Bull Analyst: ...\\nBear Analyst: ..."）切成逐轮发言列表。
+
+    供前端辩论气泡流可视化：[{side, text, round}]。
+    """
+    import re
+    history = debate.get("history", "") or ""
+    if not history:
+        return []
+    # 按发言者标签切分（Bull/Bear/Risky/Safe/Neutral + 中文别名）
+    pat = re.compile(rf"({'|'.join(speakers)})\s*Analyst[:：]\s*")
+    parts = pat.split(history)
+    # parts 形如 [前言, side1, text1, side2, text2, ...]
+    out = []
+    for i in range(1, len(parts) - 1, 2):
+        side, text = parts[i], parts[i + 1].strip()
+        if not text:
+            continue
+        out.append({"side": side, "text": text[:2000],
+                    "round": len([o for o in out if o["side"] == side]) + 1})
+    return out
 # 分析线程池：单用户排队串行（避免 API key 并发限流），全局并发 4
 _EXECUTOR = ThreadPoolExecutor(max_workers=4)
 # 用户内串行队列：token → 锁
@@ -219,10 +242,17 @@ def _run_analysis(task_id: str, token: str, ticker: str, trade_date: Optional[st
             )
             final_state, decision = ta.propagate(ticker, trade_date)
             task["current_step"] = None  # 完成后清空当前步骤
+            # 辩论提取（前端气泡流可视化用）：多空 + 风险三方
             reports = {k: final_state.get(k, "") for k in (
                 "market_report", "news_report", "fundamentals_report",
                 "sentiment_report", "investment_plan",
                 "trader_investment_plan", "final_trade_decision")}
+            task["debate"] = {
+                "invest": _parse_debate(final_state.get("investment_debate_state") or {},
+                                        ("Bull", "Bear")),
+                "risk": _parse_debate(final_state.get("risk_debate_state") or {},
+                                      ("Risky", "Safe", "Neutral")),
+            }
             # 写入用户内存历史
             with _LOCK:
                 session = _SESSIONS.get(token)
@@ -359,7 +389,8 @@ def full_report(token: str, task_id: str):
     if task["status"] != "done":
         raise HTTPException(409, f"任务未完成: {task['status']}")
     return {"ticker": task["ticker"], "decision": task.get("decision"),
-            "reports": task.get("reports", {})}
+            "reports": task.get("reports", {}),
+            "debate": task.get("debate", {"invest": [], "risk": []})}
 
 
 @app.get("/api/history/{token}")
@@ -481,6 +512,91 @@ def reset_session(token: str):
     return {"ok": True}
 
 
+# ---------- 个股详情页（A5：K线 + 新闻 + 一键分析入口） ----------
+@app.get("/api/stock/{ticker}")
+def stock_detail(ticker: str):
+    """个股详情（公开数据）：腾讯实时快照 + 近 60 日 K 线 + 近期新闻。"""
+    import datetime as dt
+    t = ticker.strip()
+    if not (len(t) == 6 and t.isdigit()):
+        raise HTTPException(400, f"不是有效的 A 股代码: {t!r}")
+    from stockflow.dataflows.akshare_source import get_news
+    today = dt.date.today().isoformat()
+    out = {"ticker": t}
+    try:
+        # 实时快照
+        import requests
+        symbol = ("sh" if t.startswith(("6", "9")) else "sz") + t
+        r = requests.get(f"https://qt.gtimg.cn/q={symbol}",
+                         headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        parts = r.content.decode("gbk", errors="ignore").split("~")
+        out["name"] = parts[1]
+        out["price"] = float(parts[3])
+        out["prev_close"] = float(parts[4])
+        out["chg_pct"] = round((float(parts[3]) / float(parts[4]) - 1) * 100, 2)
+        out["turnover"] = parts[38] if len(parts) > 38 else None
+        out["market_cap"] = parts[45] if len(parts) > 45 else None
+    except Exception:
+        pass
+    try:
+        # 近 60 日 K 线（前端画图用结构化数据）
+        from stockflow.dataflows.akshare_source import _fetch_ohlc_tencent
+        df = _fetch_ohlc_tencent(symbol, (dt.date.fromisoformat(today) - dt.timedelta(days=120)).isoformat(), today)
+        if df is not None:
+            out["kline"] = [
+                {"date": str(r["日期"]), "open": r["开盘"], "close": r["收盘"],
+                 "high": r["最高"], "low": r["最低"]}
+                for _, r in df.iterrows()
+            ]
+    except Exception:
+        out["kline"] = []
+    try:
+        out["news"] = get_news(t, cache_ttl=1800)
+    except Exception:
+        out["news"] = "（新闻获取失败）"
+    return out
+
+
+# ---------- 决策即时基线（胜率页冷启动体验） ----------
+@app.get("/api/paper/{token}/live-baseline")
+def paper_live_baseline(token: str):
+    """每笔未满 5 日期限的决策：按当日价格成交的假设浮盈（决策价→现价）。
+
+    让新用户在胜率统计出现前就能看到"若按 AI 建议操作"的即时收益感。
+    """
+    s = _existing_session(token)
+    items = s.get("history", [])
+    out = []
+    for it in items:
+        if it.get("action") == "持有":
+            continue
+        rec = {"ticker": it["ticker"], "trade_date": it["trade_date"],
+               "action": it["action"], "confidence": it["confidence"],
+               "created_at": it["created_at"], "price_then": None,
+               "price_now": None, "live_pnl_pct": None}
+        try:
+            price_now = _realtime_price(it["ticker"])
+            rec["price_now"] = round(price_now, 2)
+            # 决策日收盘价：从腾讯 K 线取
+            import datetime as dt
+            d = dt.date.fromisoformat(it["trade_date"])
+            end = (d + dt.timedelta(days=10)).isoformat()
+            symbol = ("sh" if it["ticker"].startswith(("6", "9")) else "sz") + it["ticker"]
+            from stockflow.dataflows.akshare_source import _fetch_ohlc_tencent
+            df = _fetch_ohlc_tencent(symbol, it["trade_date"], end, retries=1)
+            if df is not None and not df.empty:
+                df = df.sort_values("日期")
+                row = df[df["日期"] == it["trade_date"]]
+                if row.empty:
+                    row = df.head(1)
+                base = float(row.iloc[0]["收盘"])
+                rec["price_then"] = round(base, 2)
+                rec["live_pnl_pct"] = round((price_now / base - 1) * 100
+                                            * (1 if it["action"] == "买入" else -1), 2)
+        except Exception:
+            pass
+        out.append(rec)
+    return {"items": list(reversed(out))}
 # ---------- 批量分析（B1） ----------
 class BatchBody(BaseModel):
     tickers: list[str]          # 6 位代码列表（≤10）
