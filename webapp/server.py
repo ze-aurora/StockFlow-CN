@@ -144,13 +144,20 @@ class LLMConfigBody(BaseModel):
 class AnalyzeBody(BaseModel):
     ticker: str                    # A 股 6 位代码
     trade_date: Optional[str] = None  # 默认今天
+    depth: Optional[int] = None        # 研究深度 1-5（默认 3，映射辩论轮数）
+    analysts: Optional[list[str]] = None  # 选用的分析师 key（默认全 4 个）
 
 
-def _run_analysis(task_id: str, token: str, ticker: str, trade_date: Optional[str]):
-    """在用户锁内跑完整流水线（单用户串行，多用户并行）。"""
+def _run_analysis(task_id: str, token: str, ticker: str, trade_date: Optional[str],
+                 depth: Optional[int] = None, analysts: Optional[list] = None,
+                 _skip_user_lock: bool = False):
+    """跑完整流水线。默认用户锁内（单用户串行防 key 并发限流）；
+    批量模式 _skip_user_lock=True 用独立小池控制并发（3 路）。"""
     task = _TASKS[task_id]
-    lock = _get_user_lock(token)
-    with lock:
+    import contextlib
+    lock_cm = (_get_user_lock(token) if not _skip_user_lock
+               else contextlib.nullcontext())
+    with lock_cm:
         session = _get_session(token, create=False)
         llm_cfg = session["llm"] if session else None
         if not llm_cfg:
@@ -161,7 +168,13 @@ def _run_analysis(task_id: str, token: str, ticker: str, trade_date: Optional[st
             from stockflow.llm import create_llm
             import datetime as dt
 
-            config = build_config(research_depth=2)
+            config = build_config(research_depth=depth if depth and 1 <= depth <= 5 else 3)
+            # 分析师团队选择（前端 4 卡片：market/fundamentals/news/social）
+            if analysts:
+                valid_keys = {"market", "fundamentals", "news", "social"}
+                chosen = [a for a in analysts if a in valid_keys]
+                if chosen:
+                    config["selected_analysts"] = chosen
             # 用户自选模型覆盖
             if llm_cfg.get("quick_model"):
                 config["quick_think_llm"] = llm_cfg["quick_model"]
@@ -177,6 +190,23 @@ def _run_analysis(task_id: str, token: str, ticker: str, trade_date: Optional[st
             # 关键隔离：用户 key 只进本次 TradingGraph 实例，任务结束随实例回收。
             # save_results=False：分析全程不写任何磁盘（P1-3，原临时目录方案在
             # 进程崩溃时会残留用户数据）
+            # 进度流：LangGraph stream 的 on_progress 钩子 → task["steps"]（前端轮询）
+            task["steps"] = []
+            task["current_step"] = None
+            _STEP_NAMES = {
+                "market_report": "📈 市场分析师", "fundamentals_report": "💰 基本面分析师",
+                "news_report": "📰 新闻分析师", "sentiment_report": "💭 情绪分析师",
+                "investment_plan": "🔬 研究经理（裁决）", "trader_investment_plan": "💼 交易员",
+                "final_trade_decision": "👔 风险经理（最终裁决）",
+                "final_decision_structured": "🗳 自洽性投票",
+            }
+            def _on_progress(key: str):
+                import time as _t
+                name = _STEP_NAMES.get(key, key)
+                task["current_step"] = name
+                task["steps"].append({"key": key, "name": name,
+                                      "at": _t.strftime("%H:%M:%S")})
+            config["on_progress"] = _on_progress
             ta = TradingGraph(
                 config=config,
                 save_results=False,
@@ -188,6 +218,7 @@ def _run_analysis(task_id: str, token: str, ticker: str, trade_date: Optional[st
                                      base_url=llm_cfg.get("base_url")),
             )
             final_state, decision = ta.propagate(ticker, trade_date)
+            task["current_step"] = None  # 完成后清空当前步骤
             reports = {k: final_state.get(k, "") for k in (
                 "market_report", "news_report", "fundamentals_report",
                 "sentiment_report", "investment_plan",
@@ -296,7 +327,8 @@ def analyze(token: str, body: AnalyzeBody):
     task_id = uuid.uuid4().hex[:12]
     _TASKS[task_id] = {"token": token, "status": "running", "ticker": ticker,
                        "created_at": datetime.now().isoformat(timespec="seconds")}
-    _EXECUTOR.submit(_run_analysis, task_id, token, ticker, body.trade_date)
+    _EXECUTOR.submit(_run_analysis, task_id, token, ticker, body.trade_date,
+                     body.depth, body.analysts)
     return {"task_id": task_id}
 
 
@@ -311,7 +343,9 @@ def _auth_task(task_id: str, token: str) -> dict:
 def task_status(token: str, task_id: str):
     task = _auth_task(task_id, token)
     out = {"task_id": task_id, "status": task["status"],
-           "ticker": task["ticker"], "created_at": task["created_at"]}
+           "ticker": task["ticker"], "created_at": task["created_at"],
+           "current_step": task.get("current_step"),
+           "steps": task.get("steps", [])}
     if task["status"] == "done":
         out["decision"] = task.get("decision")
     if task["status"] == "failed":
@@ -474,25 +508,37 @@ def batch_analyze(token: str, body: BatchBody):
              "action": None, "confidence": None} for t in tickers],
         "invalid": invalid, "created_at": datetime.now().isoformat(timespec="seconds"),
     }
-    # 复用单股任务机制：逐只 submit（用户锁保证串行），完成后回写批次项
-    def _chain():
+    # 并行跑（3 路并发：免费档限流桶实测够用），完成后回写批次项。
+    # 注：不走 _run_analysis 的用户锁（那会退化为串行）；批量配置一致、
+    # TradingGraph 实例相互独立，线程安全由 _TASKS/会话写入端加锁保证。
+    from concurrent.futures import ThreadPoolExecutor
+    batch_pool = ThreadPoolExecutor(max_workers=3)
+
+    def _one(item):
         b = _BATCHES[batch_id]
-        for item in b["items"]:
-            try:
-                task_id = uuid.uuid4().hex[:12]
-                _TASKS[task_id] = {"token": token, "status": "running", "ticker": item["ticker"],
-                                   "created_at": datetime.now().isoformat(timespec="seconds")}
-                item["task_id"] = task_id
-                item["status"] = "running"
-                _run_analysis(task_id, token, item["ticker"], None)
-                task = _TASKS.get(task_id, {})
-                item["status"] = task.get("status", "failed")
-                item["action"] = (task.get("decision") or {}).get("action")
-                item["confidence"] = (task.get("decision") or {}).get("confidence")
-            except Exception as e:
-                item["status"] = "failed"
-                item["error"] = _scrub(str(e))[:200]
-        b["status"] = "done"
+        try:
+            task_id = uuid.uuid4().hex[:12]
+            _TASKS[task_id] = {"token": token, "status": "running", "ticker": item["ticker"],
+                               "created_at": datetime.now().isoformat(timespec="seconds")}
+            item["task_id"] = task_id
+            item["status"] = "running"
+            _run_analysis_unlocked = lambda tid, tok, t, d: _run_analysis(
+                tid, tok, t, d, _skip_user_lock=True)
+            _run_analysis_unlocked(task_id, token, item["ticker"], None)
+            task = _TASKS.get(task_id, {})
+            item["status"] = task.get("status", "failed")
+            item["action"] = (task.get("decision") or {}).get("action")
+            item["confidence"] = (task.get("decision") or {}).get("confidence")
+        except Exception as e:
+            item["status"] = "failed"
+            item["error"] = _scrub(str(e))[:200]
+
+    def _chain():
+        futs = [batch_pool.submit(_one, item) for item in _BATCHES[batch_id]["items"]]
+        from concurrent.futures import wait as _wait
+        _wait(futs)
+        _BATCHES[batch_id]["status"] = "done"
+        batch_pool.shutdown(wait=False)
     _EXECUTOR.submit(_chain)
     return {"batch_id": batch_id, "n": len(tickers), "invalid": invalid}
 

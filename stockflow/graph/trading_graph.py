@@ -157,8 +157,23 @@ class TradingGraph:
 
         final_state = {}
         config = {"recursion_limit": self.config.get("max_recur_limit", 100)}
+        # 进度回调：stream 每步吐全量 state，节点名从新增/变化的 key 推断。
+        # Web 模式用它把"当前智能体"实时推给前端（真实进度而非轮播动画）。
+        on_progress = self.config.get("on_progress")
+        _PROGRESS_KEYS = (  # 只报告业务里程碑，过滤初始 state 的杂项 key
+            "market_report", "fundamentals_report", "news_report", "sentiment_report",
+            "investment_plan", "trader_investment_plan", "final_trade_decision",
+            "final_decision_structured")
+        seen_keys = set()
         for chunk in self.graph.stream(init, stream_mode="values", config=config):
             final_state = chunk
+            if on_progress:
+                new_keys = {k for k in chunk
+                            if k not in seen_keys and k in _PROGRESS_KEYS
+                            and chunk[k] not in ("", None, {})}
+                for k in sorted(new_keys):
+                    on_progress(k)
+                seen_keys |= new_keys
 
         # 优先使用风险经理的结构化投票结果（增强），否则正则提取
         structured = final_state.get("final_decision_structured") or {}
