@@ -8,6 +8,7 @@ AKShare 免费无 key；东财接口需要 UA，akshare 已内置处理，失败
 """
 
 import datetime as dt
+import math
 from typing import Optional
 
 import pandas as pd
@@ -61,6 +62,111 @@ def _fmt(v) -> str:
     if isinstance(v, float):
         return f"{v:.2f}"
     return str(v)
+
+
+def _safe_last(series) -> Optional[float]:
+    """取序列末位的浮点值；缺列/空/NaN/inf 一律返回 None（宁可不给行，也不给 nan）。"""
+    if series is None or len(series) == 0:
+        return None
+    v = pd.to_numeric(series, errors="coerce").iloc[-1]
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _derived_metrics(df: pd.DataFrame) -> dict:
+    """预计算提示词要求模型引用的派生列：现价偏离MA20(%) 与 量比(近5日均量/近20日均量)。
+
+    存在意义：分析师提示词一直在问这两个数，但工具只给 MA20 绝对值——等于让模型自己做
+    算术（容易算错，还会与它自己写的表格打架）。这里用已拉到的数据算好，零新增请求。
+    返回 {"ma20_gap": 百分数, "vol_ratio": 倍数}；缺列、样本不足、分母为 0、NaN/inf
+    时对应项为 None，调用方据此整行省略。
+    """
+    out = {"ma20_gap": None, "vol_ratio": None}
+    if df is None or df.empty or "close" not in df.columns:
+        return out
+    close = pd.to_numeric(df["close"], errors="coerce")
+    last_close = _safe_last(close)
+    if last_close is not None:
+        ma20 = _safe_last(df["MA20"]) if "MA20" in df.columns else None
+        if ma20 is None and len(close) >= 20:
+            ma20 = _safe_last(close.rolling(20).mean())
+        if ma20:  # 0 或 None 都直接跳过（除零保护）
+            out["ma20_gap"] = (last_close / ma20 - 1) * 100
+    if "volume" in df.columns and len(df) >= 20:
+        vol = pd.to_numeric(df["volume"], errors="coerce")
+        v5 = float(vol.tail(5).mean(skipna=True))
+        v20 = float(vol.tail(20).mean(skipna=True))
+        if math.isfinite(v5) and math.isfinite(v20) and v20 > 0:
+            out["vol_ratio"] = v5 / v20
+    return out
+
+
+# 东财 stock_value_em 中文列 → 内部键（_valuation_snapshot_lines 与 as_of 过滤都按内部键工作）
+_VALUATION_EM_RENAME = {"数据日期": "trade_date", "PE(TTM)": "pe_ttm",
+                        "市净率": "pb", "总市值": "total_mv"}
+
+
+def _normalize_valuation_em(df) -> Optional[pd.DataFrame]:
+    """东财估值接口（stock_value_em）适配器：列名归一到内部键，失败显式返回 None。
+
+    单位换算：源侧 总市值 为元，内部约定与展示标签「总市值(亿)」为亿元，此处除 1e8。
+    该源无股息率，dv_ttm 列缺失时格式化端整字段省略（属预期，不造数）。
+    存在意义（防再次静默失效）：日期列或 PE/PB 任一估值列缺失、全部行日期无效时
+    返回 None，让调用方走「估值指标本次未取到」的显式声明路径——PE 列丢了却照给
+    PB 这种"半截数据"，和这次静默缺 PE 数月是同一类事故，绝不放行。
+    """
+    if df is None or getattr(df, "empty", True):
+        return None
+    out = df.rename(columns={c: _VALUATION_EM_RENAME[c] for c in df.columns
+                             if c in _VALUATION_EM_RENAME})
+    if "trade_date" not in out.columns or not {"pe_ttm", "pb"} <= set(out.columns):
+        return None  # 列名漂移：视为源失败，绝不给下游半截数据
+    cols = [c for c in ("trade_date", "pe_ttm", "pb", "dv_ttm", "total_mv") if c in out.columns]
+    out = out[cols].copy()
+    # 日期统一为 'YYYY-MM-DD' 字符串：as_of 过滤按字符串比较，字典序即时序
+    out["trade_date"] = pd.to_datetime(out["trade_date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    if "total_mv" in out.columns:
+        out["total_mv"] = pd.to_numeric(out["total_mv"], errors="coerce") / 1e8
+    for col in ("pe_ttm", "pb"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+    out = out.dropna(subset=["trade_date"]).sort_values("trade_date").reset_index(drop=True)
+    return out if not out.empty else None
+
+
+def _valuation_snapshot_lines(val: pd.DataFrame) -> list:
+    """估值快照行：必须带上所引那一行的实际 trade_date（分析师提示词要求"引估值写数据日期"，
+    不打印日期这条规则就不可执行）。缺列/缺值只省略对应字段，不输出 nan。
+
+    返回 ["快照日期(估值行实际日期)=2026-09-04", "PE_TTM=8.51  PB=0.98 ..."]；
+    列都在但值全为 NaN 时返回单行『本次估值字段全部缺失』提示（不给空段，免得模型自行补齐）。
+    """
+    if val is None or val.empty:
+        return []
+    last = val.iloc[-1]
+    raw_date = last.get("trade_date") if "trade_date" in val.columns else None
+    try:
+        has_date = raw_date is not None and not pd.isna(raw_date)
+    except (TypeError, ValueError):
+        has_date = False
+    date_txt = str(raw_date)[:10] if has_date else "工具未提供"
+    fields = []
+    for label, key, suffix in (("PE_TTM", "pe_ttm", ""), ("PB", "pb", ""),
+                               ("股息率", "dv_ttm", "%"), ("总市值(亿)", "total_mv", "")):
+        raw = last.get(key)
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(v):
+            continue
+        fields.append(f"{label}={v:.2f}{suffix}")
+    if not fields:
+        return [f"快照日期({date_txt})：本次估值字段全部缺失，请写明『工具结果未提供』"]
+    return [f"快照日期(估值行实际日期)={date_txt}", "  ".join(fields)]
 
 
 def _fetch_ohlc_tencent(s: str, start: str, end: str, retries: int = 3):
@@ -175,9 +281,13 @@ def get_market_data(symbol: str, end_date: str, lookback_days: int = 365,
             prev_close = row["close"]
 
         last = df.iloc[-1]
+        # 派生列预计算（分析师提示词要的偏离%与量比，工具算好，别让模型自己开算术）
+        derived = _derived_metrics(df)
         lines += ["", "【最新技术指标】"]
         lines.append(f"MA5={_fmt(last['MA5'])}  MA10={_fmt(last['MA10'])}  "
                      f"MA20={_fmt(last['MA20'])}  MA60={_fmt(last['MA60'])}")
+        if derived["ma20_gap"] is not None:
+            lines.append(f"现价偏离MA20(%) = {derived['ma20_gap']:+.2f}（工具已算好，直接引用）")
         lines.append(f"MACD: DIF={_fmt(last['DIF'])}  DEA={_fmt(last['DEA'])}  柱={_fmt(last['MACD'])}")
         lines.append(f"RSI14={_fmt(last['RSI14'])}")
         lines.append(f"BOLL: 上轨={_fmt(last['BOLL_UP'])} 中轨={_fmt(last['BOLL_MID'])} 下轨={_fmt(last['BOLL_LOW'])}")
@@ -197,20 +307,26 @@ def get_market_data(symbol: str, end_date: str, lookback_days: int = 365,
 
         # 量价背离检测（增强：反转点预警）
         if len(df) >= 20:
-            vol5 = df["volume"].tail(5).mean()
-            vol20 = df["volume"].tail(20).mean()
+            has_vol = "volume" in df.columns and derived["vol_ratio"] is not None
             price_up = close.iloc[-1] > close.iloc[-6]
             divergence = ""
-            if price_up and vol5 < vol20 * 0.7:
-                divergence = "⚠️ 量价背离：价格上涨但近5日均量明显萎缩（不足20日均量的70%），上行动能可能不足"
-            elif not price_up and vol5 > vol20 * 1.3:
-                divergence = "⚠️ 量价背离：价格下跌但放量（超20日均量130%），注意恐慌抛售或主力对倒"
-            lines += ["", "【量价关系】",
-                      f"近5日均量/近20日均量 = {_fmt(vol5 / vol20)}（>1 放量，<1 缩量）"]
+            if has_vol:
+                r = derived["vol_ratio"]
+                if price_up and r < 0.7:
+                    divergence = "⚠️ 量价背离：价格上涨但近5日均量明显萎缩（不足20日均量的70%），上行动能可能不足"
+                elif not price_up and r > 1.3:
+                    divergence = "⚠️ 量价背离：价格下跌但放量（超20日均量130%），注意恐慌抛售或主力对倒"
+            lines += ["", "【量价关系】"]
+            if has_vol:
+                lines.append(f"量比(近5日均量/近20日均量) = {derived['vol_ratio']:.2f}"
+                             "（>1 放量，<1 缩量；工具已算好，直接引用）")
+            else:
+                lines.append("量比：成交量数据缺失或近 20 日均量为 0，无法计算（此项不得自行估算）")
             if divergence:
                 lines.append(divergence)
             else:
-                lines.append("量价关系正常，无明显背离信号")
+                lines.append("量价关系正常，无明显背离信号" if has_vol
+                             else "无成交量数据，量价关系本节不作判断")
 
         return "\n".join(lines)
 
@@ -219,7 +335,7 @@ def get_market_data(symbol: str, end_date: str, lookback_days: int = 365,
 
 def get_fundamentals(symbol: str, cache_ttl: int = 12 * 3600,
                      as_of: Optional[str] = None) -> str:
-    """财务摘要（乐咕乐股接口）：核心财务指标近几期 + 估值。
+    """财务摘要（乐咕乐股）+ 估值快照（东财 stock_value_em，经列名归一适配器）。
 
     as_of（YYYY-MM-DD）：历史时点重放——财报期与估值行均截止到该日期，
     防止回测时用到未来才披露的财报（财报公布晚于报告期末约 1-4 个月，
@@ -236,8 +352,11 @@ def get_fundamentals(symbol: str, cache_ttl: int = 12 * 3600,
             return fin if (fin is not None and not fin.empty) else None
 
         def pull_val():
-            val = ak.stock_a_indicator_lg(symbol=s)
-            return val if (val is not None and not val.empty) else None
+            # 历史教训：此处原调的乐咕估值接口已被 akshare 1.18.94 移除，AttributeError 被
+            # _fetch_with_retry 吞掉后 val 恒为 None，PE/PB 静默缺失数月。
+            # 换成 stock_value_em（东财估值分析，列名经 _normalize_valuation_em 归一）。
+            val = _normalize_valuation_em(ak.stock_value_em(symbol=s))
+            return val
 
         fin = _fetch_with_retry(pull_fin, retries=2)
         val = _fetch_with_retry(pull_val, retries=2)
@@ -265,10 +384,12 @@ def get_fundamentals(symbol: str, cache_ttl: int = 12 * 3600,
                 vals = [_fmt(row[c]) for c in cols[:5]]
                 parts.append(" | ".join([str(row["指标"])] + vals))
         if val is not None:
-            last = val.iloc[-1]
-            parts += ["", "【最新估值指标】",
-                      f"PE_TTM={_fmt(last.get('pe_ttm'))}  PB={_fmt(last.get('pb'))}  "
-                      f"股息率={_fmt(last.get('dv_ttm'))}%  总市值(亿)={_fmt(last.get('total_mv'))}"]
+            parts += ["", "【最新估值指标】"] + _valuation_snapshot_lines(val)
+        if fin is None:
+            parts += ["", "数据源说明：财务摘要本次未取到（乐咕乐股），以上仅为估值快照（东方财富），"
+                          "不构成完整基本面数据。"]
+        elif val is None:
+            parts += ["", "数据源说明：估值指标本次未取到（东方财富估值接口），以上仅为财务摘要。"]
         text = "\n".join(parts)
         return text if len(parts) > 2 else None
 

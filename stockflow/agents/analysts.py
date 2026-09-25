@@ -16,6 +16,14 @@ from stockflow.dataflows.toolkit import Toolkit
 
 REPORT_MIN_LEN = 100
 
+# 四个分析师共用的数据纪律（反幻觉：不自行算数、写明实际数据日期、异常字段不入结论）
+COMMON_DATA_RULES = (
+    "通用纪律：\n"
+    "- 工具已经给出的派生列（如现价偏离MA20%、量比）以工具为准，不要自行计算精确数值；\n"
+    "- 工具给出的数据截止日期与分析日期不一致时，正文必须写明实际数据日期；\n"
+    "- 被工具标记为缺失或口径异常的字段，只能写进数据说明，不得进入结论与风险线索。"
+)
+
 
 def _extract_report(messages: list, min_len: int = REPORT_MIN_LEN) -> str:
     """从消息列表里找最近一条有实质文本内容的 AIMessage 作为报告。"""
@@ -48,7 +56,7 @@ def _make_analyst(llm: BaseChatModel,
     AIMessage 之后，属于同一分段，天然被包含；前序分析师的报告位于 start 之前，被排除。
     """
     prompt = ChatPromptTemplate.from_messages([
-        ("system", role_desc + "\n" + system_extra),
+        ("system", role_desc + "\n" + system_extra + "\n" + COMMON_DATA_RULES),
         MessagesPlaceholder("messages"),
     ])
     chain = prompt | llm.bind_tools([tool])
@@ -94,6 +102,10 @@ def create_market_analyst(llm: BaseChatModel, toolkit=Toolkit):
             "用于识别动量枯竭：偏离>+3% 且量比>1.1 时必须警示）、"
             "60日线方位（趋势判断）、支撑与压力位、技术面结论。\n"
             "注意：单一技术信号在近期均不稳定，结论请综合多指标并明确指出互相矛盾之处。\n"
+            "数值纪律：\n"
+            "- 工具已算好现价偏离MA20% 与量比，直接引用，正文与表格里的数值必须与工具完全一致；\n"
+            "- 写任何大小/高低关系前先按工具真实数值逐项核对，不得写出与真实数值相反的比较式；"
+            "拿不准就只逐项列关系，不要做链式排序。\n"
             "货币单位为人民币。不要自创标题格式。"
         ),
         tool=toolkit.get_stock_market_data,
@@ -113,6 +125,10 @@ def create_fundamentals_analyst(llm: BaseChatModel, toolkit=Toolkit):
             "1. 首先调用 get_stock_fundamentals 工具获取数据（没有工具结果就必须先调用）；\n"
             "2. 拿到数据后立即生成报告，不要重复调用工具；\n"
             "3. 报告为中文 Markdown，包含章节：财务指标分析、估值水平、成长性、基本面结论。\n"
+            "数据纪律：\n"
+            "- 工具结果里没有的字段，必须写明『工具结果未提供/该维度仍待验证』，不得用经验值或行业惯例补齐；\n"
+            "- 引用估值必须带上工具给出的估值快照日期；快照日期早于分析日期时以工具日期为准；\n"
+            "- A股季度财报默认累计口径：不得当作单季数据，不得据此下逐季改善结论，也不得把各季相加。\n"
             "货币单位为人民币。不要自创标题格式。"
         ),
         tool=toolkit.get_stock_fundamentals,
@@ -132,6 +148,10 @@ def create_news_analyst(llm: BaseChatModel, toolkit=Toolkit):
             "1. 首先调用 get_stock_news 工具获取新闻（没有工具结果就必须先调用）；\n"
             "2. 拿到数据后立即生成报告，不要重复调用工具；\n"
             "3. 报告为中文 Markdown，包含章节：重要新闻解读、利好与利空因素、消息面结论。\n"
+            "数据纪律：\n"
+            "- 同一事件被转载、转述或跟进报道的，合并成一条核心事件再解读，不得按条数累加成多个利好/利空；\n"
+            "- 只有标题、时间、来源时，不得补造金额、比例或监管结论；材料不足就写材料不足；\n"
+            "- 方向互相冲突的，必须写明冲突点以及为什么不能下更强的结论。\n"
             "货币单位为人民币。不要自创标题格式。"
         ),
         tool=toolkit.get_stock_news,
@@ -151,6 +171,10 @@ def create_social_analyst(llm: BaseChatModel, toolkit=Toolkit):
             "1. 首先调用 get_stock_sentiment 工具获取情绪数据（没有工具结果就必须先调用）；\n"
             "2. 拿到数据后立即生成报告，不要重复调用工具；\n"
             "3. 报告为中文 Markdown，包含章节：情绪指标解读、情绪趋势判断、情绪面结论。\n"
+            "数据纪律：\n"
+            "- 若工具说明情绪结果来自新闻关键词回退摘要，本节开头必须写明，后文不得出现KOL、散户、机构、社区分层表述；\n"
+            "- 只有快照或近 7 天数据时，禁止写持续升温、连续多日改善、情绪已经反转这类趋势判断；\n"
+            "- 正负信号并存时必须写明冲突点与结论强度限制，至少点明一项限制因素。\n"
             "货币单位为人民币。不要自创标题格式。"
         ),
         tool=toolkit.get_stock_sentiment,
