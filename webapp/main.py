@@ -115,13 +115,15 @@ web.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
 from webapp.server import app as api_app
 web.include_router(api_app.router)
 
-# 资料库、定时任务、选股、用户偏好、链路追踪的 router 自带 /api 前缀（同样勿 mount）
-from webapp import library, scheduler, screen, prefs, trace
+# 资料库、定时任务、选股、用户偏好、链路追踪、运维（缓存/日志）的 router
+# 自带 /api 前缀（同样勿 mount）
+from webapp import library, scheduler, screen, prefs, trace, ops
 web.include_router(library.router)
 web.include_router(scheduler.router)
 web.include_router(screen.router)
 web.include_router(prefs.router)
 web.include_router(trace.router)
+web.include_router(ops.router)
 
 _INDEX_HTML = (Path(__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
 

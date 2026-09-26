@@ -12,11 +12,13 @@ from webapp.server import app
 
 
 @pytest.fixture()
-def client():
+def client(isolated_cache):
     return TestClient(app)
 
 
 def _clear_cache():
+    """清的是 isolated_cache 指到 tmp 的快照缓存（client fixture 已注入），
+    不是她真实的 .cache——整库 clear 会把当天行情快照一起抹掉。"""
     from stockflow.dataflows.cache import get_cache
     get_cache().clear()
 

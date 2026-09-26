@@ -304,8 +304,11 @@ def test_derived_metrics_omits_instead_of_printing_nan():
     assert src._derived_metrics(bad)["ma20_gap"] is None           # 末价 NaN
 
 
-def test_get_market_data_prints_derived_columns(monkeypatch):
-    """端到端（仍离线）：东财接口用合成 K 线替身，输出里必须带上算好的两列。"""
+def test_get_market_data_prints_derived_columns(monkeypatch, isolated_cache):
+    """端到端（仍离线）：东财接口用合成 K 线替身，输出里必须带上算好的两列。
+
+    isolated_cache：clear() 落在 tmp 目录，不清她真实 .cache。
+    """
     import akshare as ak
     from stockflow.dataflows.cache import get_cache
     get_cache().clear()

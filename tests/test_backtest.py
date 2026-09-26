@@ -291,8 +291,11 @@ def test_strategy_curve_accumulates_buy_rets():
 
 # ---------- 路由冒烟（TestClient + monkeypatch，不联网） ----------
 
-def test_backtest_route_contract(monkeypatch):
-    """/api/backtest/{code}：mock 腾讯日线 + 名称接口，验证契约字段齐全。"""
+def test_backtest_route_contract(monkeypatch, isolated_cache):
+    """/api/backtest/{code}：mock 腾讯日线 + 名称接口，验证契约字段齐全。
+
+    isolated_cache 把快照缓存指到 tmp：clear() 只清自己的，不动她真实 .cache。
+    """
     from fastapi.testclient import TestClient
     from webapp import server as srv
     from stockflow.dataflows.cache import get_cache
@@ -337,7 +340,7 @@ def test_backtest_route_contract(monkeypatch):
     get_cache().clear()   # 清掉 mock 数据缓存
 
 
-def test_backtest_route_source_down(monkeypatch):
+def test_backtest_route_source_down(monkeypatch, isolated_cache):
     """数据源失败 → 200 + {ok:false, error:数据源不可用}（不抛 500）。"""
     from fastapi.testclient import TestClient
     from webapp import server as srv
@@ -353,7 +356,7 @@ def test_backtest_route_source_down(monkeypatch):
     get_cache().clear()
 
 
-def test_backtest_route_days_clamp(monkeypatch):
+def test_backtest_route_days_clamp(monkeypatch, isolated_cache):
     """days 越界 clamp 到 60~500（有数据时响应回 clamp 后的 days）；非法代码 400。"""
     from fastapi.testclient import TestClient
     from webapp import server as srv
