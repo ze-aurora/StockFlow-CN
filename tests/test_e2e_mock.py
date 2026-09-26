@@ -142,6 +142,11 @@ def _mock_data_flows(monkeypatch):
                         lambda *a, **k: "股票 600036 情绪（mock）\n情绪得分: 0.20")
     monkeypatch.setattr(src, "get_market_regime",
                         lambda *a, **k: "【A股市场整体环境】(mock)\n市况判读: 震荡市")
+    # 风险维度体检走真实 akshare（8 个接口 × 重试），e2e 必须一起替掉
+    import stockflow.dataflows.risk_factors as rf
+    monkeypatch.setattr(
+        rf, "collect_risk_factors",
+        lambda *a, **k: {"text": "【风险维度体检（mock）】\n### 停牌｜状态：ok"})
 
 
 def test_e2e_full_pipeline(monkeypatch, tmp_path):

@@ -124,6 +124,7 @@ REPORT_DIR_DEFAULT = os.path.join(
 # 环节 key → 中文步骤名：进度流（/api/task）与链路追踪（/api/tasks/{id}/trace）
 # 共用这一份，避免两处各写一份而漂移。
 STEP_NAMES = {
+    "risk_factors_report": "🩺 风险维度体检",
     "market_report": "📈 市场分析师", "fundamentals_report": "💰 基本面分析师",
     "news_report": "📰 新闻分析师", "sentiment_report": "💭 情绪分析师",
     "investment_plan": "🔬 研究经理（裁决）", "trader_investment_plan": "💼 交易员",
@@ -420,6 +421,7 @@ def _run_analysis(task_id: str, token: str, ticker: str, trade_date: Optional[st
             task["current_step"] = None  # 完成后清空当前步骤
             # 辩论提取（前端气泡流可视化用）：多空 + 风险三方
             reports = {k: final_state.get(k, "") for k in (
+                "risk_factors_report",
                 "market_report", "news_report", "fundamentals_report",
                 "sentiment_report", "investment_plan",
                 "trader_investment_plan", "final_trade_decision")}
@@ -711,6 +713,11 @@ def _report_markdown(task: dict, task_id: str) -> str:
         lines += ["", f"**决策理由**：{d['reasoning']}"]
 
     reports = task.get("reports") or {}
+    # 体检块是确定性取数（不是某位分析师写的），单列一节放在分析师报告之前；
+    # 块内自带「### 维度」小标题和「数据不可得」声明，这里原样落进报告。
+    risk_block = str(reports.get("risk_factors_report") or "").strip()
+    if risk_block:
+        lines += ["", "## 风险维度体检", "", risk_block, ""]
     lines += ["", "## 分析师报告", ""]
     for key, title in _REPORT_SECTIONS:
         lines.append(f"### {title}")

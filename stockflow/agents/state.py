@@ -34,6 +34,8 @@ class AgentState(MessagesState):
     news_report: str
     fundamentals_report: str
     sentiment_report: str
+    # 风险维度体检（确定性取数，不经 LLM）：停牌/ST/质押/解禁/股东户数/审计/龙虎榜/大宗
+    risk_factors_report: str
     # 工具调用计数（防 ReAct 死循环）
     market_tool_call_count: int
     news_tool_call_count: int

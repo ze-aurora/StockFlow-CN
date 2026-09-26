@@ -9,6 +9,7 @@
 
 import datetime as dt
 import json
+import logging
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from langchain_core.messages import HumanMessage
@@ -26,6 +27,8 @@ from stockflow.config import RESULTS_DIR, build_config
 from stockflow.dataflows.toolkit import Toolkit
 from stockflow.graph.conditional import ConditionalLogic
 from stockflow.llm import create_llm
+
+logger = logging.getLogger("stockflow")
 
 
 class TradingGraph:
@@ -135,6 +138,7 @@ class TradingGraph:
             "trade_date": trade_date,
             "market_report": "", "news_report": "", "fundamentals_report": "",
             "sentiment_report": "",
+            "risk_factors_report": "",
             "market_tool_call_count": 0, "news_tool_call_count": 0,
             "fundamentals_tool_call_count": 0, "social_tool_call_count": 0,
             "investment_debate_state": {"history": "", "current_response": "", "count": 0},
@@ -154,6 +158,7 @@ class TradingGraph:
             trade_date = dt.date.today().isoformat()
         trade_date = dt.date.fromisoformat(trade_date).isoformat()
         init = self._initial_state(ticker, trade_date)
+        init["risk_factors_report"] = self._risk_factors(ticker, trade_date)
 
         final_state = {}
         config = {"recursion_limit": self.config.get("max_recur_limit", 100)}
@@ -161,6 +166,7 @@ class TradingGraph:
         # Web 模式用它把"当前智能体"实时推给前端（真实进度而非轮播动画）。
         on_progress = self.config.get("on_progress")
         _PROGRESS_KEYS = (  # 只报告业务里程碑，过滤初始 state 的杂项 key
+            "risk_factors_report",
             "market_report", "fundamentals_report", "news_report", "sentiment_report",
             "investment_plan", "trader_investment_plan", "final_trade_decision",
             "final_decision_structured")
@@ -209,6 +215,22 @@ class TradingGraph:
             self._save_results(ticker, trade_date, final_state, decision)
         return final_state, decision
 
+    def _risk_factors(self, ticker: str, trade_date: str) -> str:
+        """8 个风险维度的确定性体检块（不经 LLM，缺数显式声明）。
+
+        取数整体抛异常时返回声明文本而非空串：报告里必须留下"这一栏没做"的记录，
+        否则前端与辩论方都无法区分"没风险"和"没查"。
+        """
+        try:
+            from stockflow.dataflows.risk_factors import collect_risk_factors
+            return collect_risk_factors(ticker, as_of=trade_date)["text"]
+        except Exception as exc:                       # noqa: BLE001
+            logger.warning("风险维度体检整体取数失败: %s", str(exc)[:120])
+            return ("【风险维度体检（akshare 免费接口）】\n"
+                    "- 状态：unavailable\n"
+                    "- 数据不可得：本次体检未能完成，"
+                    "分析时不得推测、不得用 0 或上一期旧值代替。")
+
     def _trend_guard(self, ticker: str, trade_date: str, decision: dict) -> dict:
         """下行趋势拦截（回测教训固化）：
 
@@ -250,6 +272,7 @@ class TradingGraph:
         (out_dir / "decision.json").write_text(
             json.dumps(decision, ensure_ascii=False, indent=2), encoding="utf-8")
         sections = {
+            "risk_factors_report": "风险维度体检",
             "market_report": "技术面", "fundamentals_report": "基本面",
             "news_report": "新闻", "sentiment_report": "情绪",
             "investment_plan": "研究经理裁决", "trader_investment_plan": "交易员方案",

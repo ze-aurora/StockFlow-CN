@@ -100,6 +100,7 @@ class _FakeGraph:
 
     def propagate(self, ticker, trade_date):
         final_state = {
+            "risk_factors_report": "【风险维度体检】\n### 停牌｜状态：ok",
             "market_report": "技术面：多头排列。", "news_report": "无重大公告。",
             "fundamentals_report": "基本面稳健。", "sentiment_report": "情绪中性。",
             "investment_plan": "最终裁决: 买入", "trader_investment_plan": "分批建仓",
@@ -147,7 +148,8 @@ def test_completion_writes_disk_file(client, monkeypatch, rdir):
     assert data["ticker"] == "600519" and data["trade_date"] == "2026-09-25"
     assert data["status"] == "done"
     assert data["created_at"] and data["finished_at"]
-    assert set(data["decision"]) and len(data["reports"]) == 7
+    assert set(data["decision"]) and len(data["reports"]) == 8
+    assert "risk_factors_report" in data["reports"]
     assert data["debate"]["invest"][0]["side"] == "Bull"
 
 
