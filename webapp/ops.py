@@ -44,11 +44,11 @@ router = APIRouter()
 _ROOT = Path(__file__).resolve().parent.parent
 
 # 快照命名空间白名单：只有这些前缀的 key 才是"可清理的快照缓存"。
-# 取值来自 stockflow/dataflows/akshare_source.py 与 webapp/*.py 里的 cached(key,...)
-# 实际用法；新增取数命名空间时在这里登记，否则 cleanup 不认。
+# 取值来自 stockflow/dataflows/akshare_source.py、risk_factors.py 与 webapp/*.py
+# 里 cached(key, ...) 的实际用法；新增取数命名空间时在这里登记，否则 cleanup 不认。
 SNAPSHOT_PREFIXES = (
     "market", "market_regime", "fundamentals", "news", "sentiment",
-    "screen", "web",
+    "screen", "web", "risk",
 )
 _MAX_CLEANUP_KEYS = 200_000        # 单次清理硬上限（防 days=0 时把她在用的缓存全清）
 _LOG_NAME_RE = re.compile(r"[A-Za-z0-9._\-]{1,80}\.log\Z")
