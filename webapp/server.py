@@ -1716,7 +1716,8 @@ class OrderBody(BaseModel):
 
 @app.get("/api/paper/{token}")
 def paper_account(token: str):
-    """模拟账户：现金/持仓/订单流（现价实时估值）。"""
+    """模拟账户：现金/持仓/订单流（现价实时估值，盈亏含已计入的成本费用）。"""
+    from webapp import prefs as prefs_mod
     s = _existing_session(token)
     acc = _get_account(s)
     positions = []
@@ -1743,6 +1744,8 @@ def paper_account(token: str):
         "total_return_pct": round((acc["cash"] + market_value) / _PAPER_INIT_CASH * 100 - 100, 2),
         "positions": positions,
         "orders": list(reversed(acc["orders"]))[:50],
+        # 实际生效的费率（前端设置页/成本口径展示用；来源 prefs 或 default）
+        "fee_policy": prefs_mod.resolve_rates(prefs_mod.get_prefs()),
     }
 
 
@@ -1785,20 +1788,29 @@ def paper_order(token: str, body: OrderBody):
         raise HTTPException(502, "行情获取失败，稍后再试")
 
     import datetime as dt
+    from webapp import prefs as prefs_mod
     today = dt.date.today().isoformat()
+    gross = round(price * body.qty, 2)
+    rates = prefs_mod.resolve_rates(prefs_mod.get_prefs())
+    fees = prefs_mod.calc_fees(side, gross, rates)
+    # 现金净变动（带符号）：买入支出含费用，卖出收入扣费用
+    net_cash_change = round(-(gross + fees["total"]) if side == "buy"
+                            else gross - fees["total"], 2)
     with _LOCK:
         if side == "buy":
-            cost = price * body.qty
-            if cost > acc["cash"]:
-                raise HTTPException(400, f"资金不足：需 {cost:,.0f} 元，可用 {acc['cash']:,.0f} 元")
-            acc["cash"] -= cost
+            # 含费用成本：佣金+过户费计入股成本（avg_cost），持仓盈亏自然扣掉买入费
+            outlay = gross + fees["total"]
+            if outlay > acc["cash"]:
+                raise HTTPException(400, f"资金不足：需 {outlay:,.2f} 元（含费用 "
+                                         f"{fees['total']:,.2f} 元），可用 {acc['cash']:,.2f} 元")
+            acc["cash"] -= outlay
             p = acc["positions"].get(t)
             if p:
                 total_qty = p["qty"] + body.qty
-                p["avg_cost"] = (p["avg_cost"] * p["qty"] + cost) / total_qty
+                p["avg_cost"] = (p["avg_cost"] * p["qty"] + outlay) / total_qty
                 p["qty"] = total_qty
             else:
-                acc["positions"][t] = {"qty": body.qty, "avg_cost": price,
+                acc["positions"][t] = {"qty": body.qty, "avg_cost": outlay / body.qty,
                                        "bought_at": today, "analysis_id": body.analysis_id}
         else:
             p = acc["positions"].get(t)
@@ -1806,19 +1818,27 @@ def paper_order(token: str, body: OrderBody):
                 raise HTTPException(400, "持仓不足")
             if p.get("bought_at") == today:
                 raise HTTPException(400, "A 股 T+1：当日买入的股票不可当日卖出")
-            acc["cash"] += price * body.qty
+            # 卖出净额扣印花税+佣金+过户费
+            acc["cash"] += gross - fees["total"]
             p["qty"] -= body.qty
             if p["qty"] == 0:
                 acc["positions"].pop(t)
         acc["orders"].append({
             "time": datetime.now().isoformat(timespec="seconds"),
             "side": side, "ticker": t, "qty": body.qty, "price": round(price, 2),
+            "gross": gross, "fees": fees, "fee_total": fees["total"],
+            "net_cash_change": net_cash_change,
             "analysis_id": body.analysis_id,
         })
         if len(acc["orders"]) > 500:
             acc["orders"] = acc["orders"][-500:]
         _persist(token, s)
-    return {"ok": True, "price": round(price, 2)}
+    return {"ok": True, "price": round(price, 2), "side": side, "qty": body.qty,
+            "gross": gross, "fees": fees, "fee_total": fees["total"],
+            "net_cash_change": net_cash_change,
+            "cash_after": round(acc["cash"], 2),
+            "rates_used": {k: rates[k] for k in prefs_mod.DEFAULT_FEES},
+            "rates_source": rates["sources"]}
 
 
 # ---------- AI 决策准确率（D3 扩展：按动作/信心档分层的胜率统计） ----------
