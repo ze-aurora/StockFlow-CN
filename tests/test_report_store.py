@@ -87,11 +87,16 @@ def client(rdir):
 # ---------- 1. 真实完成链路：_run_analysis → 落盘 → 清内存 → 回落一致 ----------
 
 class _FakeGraph:
-    """假 TradingGraph：propagate 返回与真实同构的 final_state/decision。"""
+    """假 TradingGraph：propagate 返回与真实同构的 final_state/decision。
+
+    顺带按真实流水线的做法回调 on_progress，验证环节时刻能一路落到盘上
+    （/api/tasks/{id}/trace 的耗时全靠它）。
+    """
 
     def __init__(self, config=None, save_results=False, llm_quick=None,
                  llm_deep=None):
         self.save_results = save_results
+        self.config = config or {}
 
     def propagate(self, ticker, trade_date):
         final_state = {
@@ -107,6 +112,12 @@ class _FakeGraph:
         decision = {"action": "买入", "confidence": 0.7, "target_price": None,
                     "risk_score": 0.4, "agreement": 1.0, "reasoning": "r",
                     "suggested_position": "标准仓位"}
+        on_progress = self.config.get("on_progress")
+        if on_progress:
+            # 真实 stream 按 key 排序回调，顺序对齐才能验证步骤名映射
+            for k in sorted(final_state):
+                if k in server_mod.STEP_NAMES:
+                    on_progress(k)
         return final_state, decision
 
 
@@ -160,7 +171,14 @@ def test_no_secrets_on_disk(client, monkeypatch, rdir):
     data = json.loads(raw)
     assert set(data) == {"task_id", "token", "ticker", "trade_date",
                          "created_at", "finished_at", "status", "decision",
-                         "reports", "debate"}
+                         "reports", "debate", "steps"}
+    # steps 是白名单里唯一带时刻的字段：环节耗时靠它，形状必须锁死
+    assert data["steps"], "进度回调未贯通：盘上 steps 为空 → trace 永远算不出耗时"
+    assert all(set(s) == {"key", "name", "at", "at_iso"} for s in data["steps"])
+    got = [(s["key"], s["name"]) for s in data["steps"]]
+    assert {k for k, _ in got} == set(server_mod.STEP_NAMES) - {"final_decision_structured"}
+    # 真实 stream 按 key 字典序回调，步骤名逐个对上 STEP_NAMES（漂移即失败）
+    assert got == [(k, server_mod.STEP_NAMES[k]) for k in sorted(dict.fromkeys(k for k, _ in got))]
 
 
 def test_md_export_from_disk_fallback_matches_memory(client, monkeypatch, rdir):

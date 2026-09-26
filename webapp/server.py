@@ -121,6 +121,15 @@ TASK_TTL_HOURS = 2       # 完成任务保留时长（内存 _TASKS）
 REPORT_MAX_DEFAULT = 200
 REPORT_DIR_DEFAULT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "reports")
+# 环节 key → 中文步骤名：进度流（/api/task）与链路追踪（/api/tasks/{id}/trace）
+# 共用这一份，避免两处各写一份而漂移。
+STEP_NAMES = {
+    "market_report": "📈 市场分析师", "fundamentals_report": "💰 基本面分析师",
+    "news_report": "📰 新闻分析师", "sentiment_report": "💭 情绪分析师",
+    "investment_plan": "🔬 研究经理（裁决）", "trader_investment_plan": "💼 交易员",
+    "final_trade_decision": "👔 风险经理（最终裁决）",
+    "final_decision_structured": "🗳 自洽性投票",
+}
 _TASK_ID_RE = re.compile(r"[A-Za-z0-9_\-]{1,64}\Z")
 # 原子写 tmp 名形如 {task_id}.json.{pid}.{tid}.tmp：splitext 后 stem 允许点分段
 _TMP_STEM_RE = re.compile(r"[A-Za-z0-9_\-]{1,64}(\.[A-Za-z0-9_\-]+)*\Z")
@@ -148,8 +157,8 @@ def _report_path(task_id: str) -> Optional[str]:
 def _save_report(task_id: str, task: dict) -> Optional[str]:
     """任务完成态 → 原子写 data/reports/{task_id}.json，返回路径（失败 None）。
 
-    白名单挑字段（decision/reports/debate + 元数据），task/session 里的 llm 字段
-    结构上不可能进入 payload。写失败仅记日志——报告落盘绝不反过来搞挂分析任务。
+    白名单挑字段（decision/reports/debate/steps + 元数据），task/session 里的 llm
+    字段结构上不可能进入 payload。写失败仅记日志——报告落盘绝不反过来搞挂分析任务。
     """
     path = _report_path(task_id)
     if path is None:
@@ -166,6 +175,8 @@ def _save_report(task_id: str, task: dict) -> Optional[str]:
         "decision": task.get("decision"),
         "reports": task.get("reports", {}),
         "debate": task.get("debate", {"invest": [], "risk": []}),
+        # 环节进度（含每步时刻）：/api/tasks/{id}/trace 据此算环节耗时
+        "steps": task.get("steps", []),
     }
     tmp = None
     try:
@@ -385,19 +396,15 @@ def _run_analysis(task_id: str, token: str, ticker: str, trade_date: Optional[st
             # 进度流：LangGraph stream 的 on_progress 钩子 → task["steps"]（前端轮询）
             task["steps"] = []
             task["current_step"] = None
-            _STEP_NAMES = {
-                "market_report": "📈 市场分析师", "fundamentals_report": "💰 基本面分析师",
-                "news_report": "📰 新闻分析师", "sentiment_report": "💭 情绪分析师",
-                "investment_plan": "🔬 研究经理（裁决）", "trader_investment_plan": "💼 交易员",
-                "final_trade_decision": "👔 风险经理（最终裁决）",
-                "final_decision_structured": "🗳 自洽性投票",
-            }
+
             def _on_progress(key: str):
                 import time as _t
-                name = _STEP_NAMES.get(key, key)
+                name = STEP_NAMES.get(key, key)
                 task["current_step"] = name
                 task["steps"].append({"key": key, "name": name,
-                                      "at": _t.strftime("%H:%M:%S")})
+                                      "at": _t.strftime("%H:%M:%S"),
+                                      "at_iso": datetime.now().isoformat(
+                                          timespec="seconds")})
             config["on_progress"] = _on_progress
             ta = TradingGraph(
                 config=config,
