@@ -9,3 +9,5 @@ __pycache__/
 .pytest_cache/
 tests/_mongo_tmp/
 *.tmp
+_archive/TradingAgentsCN-20261022/keys/
+*.log

@@ -1,0 +1,9 @@
+﻿{
+    "build_type":  "portable",
+    "version":  "3.0.0-beta.4",
+    "build_timestamp":  "20260823-221833",
+    "build_date":  "2026-08-23T14:18:33Z",
+    "build_unix":  1787523514,
+    "git_commit":  "4f9c51f83",
+    "full_version":  "3.0.0-beta.4-build20260823-221833"
+}
