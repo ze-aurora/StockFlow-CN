@@ -193,3 +193,7 @@ python backtest.py --samples 5    # 只跑前 5 只股票（6 时点/只）
 - **防前视**：分析只见决策日之前的数据；评估单独拉决策日后数据对比 1/5/20 日真实涨跌
 - **Mock 基线结果**（纯技术动量规则，供 LLM 框架对照）：方向准确率 36%（5日）/ 33%（20日），策略平均 5 日收益 -0.4%（全样本基准 -0.11%）——**朴素追涨杀跌在近期震荡市中系统性亏损**，这是多智能体框架必须击败的参照系
 - 输出 `backtest_results.json`：逐样本决策/收益/评级 + 汇总统计
+
+## 许可
+
+本项目以 Apache 2.0 许可发布（见 [LICENSE](LICENSE)）。`_archive/TradingAgentsCN-20261022/` 为 [TradingAgents-CN](https://github.com/hsliuping/TradingAgents-CN)（Apache 2.0）的存档，其版权归原项目作者所有。
